@@ -147,7 +147,7 @@ export function ApiKeysView() {
           <button
             type="button"
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 self-start"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 self-start"
           >
             <Plus className="w-4 h-4" />
             Create API Key
@@ -250,7 +250,7 @@ export function ApiKeysView() {
                   onClick={() => toggleScope(sc)}
                   className={`px-2.5 py-1 text-xs font-mono rounded-md border ${
                     selectedScopes.includes(sc)
-                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      ? 'bg-lime-400 text-slate-950 border-lime-500 font-semibold'
                       : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
                   }`}
                 >
@@ -263,7 +263,7 @@ export function ApiKeysView() {
           <button
             type="submit"
             disabled={creating || selectedScopes.length === 0}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white"
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
           >
             {creating ? 'Generating...' : 'Generate Key'}
           </button>
@@ -315,7 +315,7 @@ export function ApiKeysView() {
                           <button
                             type="button"
                             onClick={() => handleRotate(k.id, k.name)}
-                            className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline"
+                            className="inline-flex items-center gap-1 text-emerald-700 dark:text-lime-400 hover:underline"
                           >
                             <RefreshCw className="w-3 h-3" /> Rotate
                           </button>
@@ -346,8 +346,8 @@ export function ApiKeysView() {
                 key={lang}
                 type="button"
                 onClick={() => setCodeLang(lang)}
-                className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap ${
-                  codeLang === lang ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap ${
+                  codeLang === lang ? 'bg-lime-400 text-slate-950' : 'text-slate-400 hover:text-white font-medium'
                 }`}
               >
                 {lang}

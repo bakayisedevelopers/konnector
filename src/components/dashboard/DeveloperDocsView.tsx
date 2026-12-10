@@ -85,7 +85,7 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               Configurable API Base URL: <span className="font-mono">{runtimeConfig.apiBaseUrl}</span> · OpenAPI 3.1 available at{' '}
-              <a href="/api/openapi.json" target="_blank" rel="noreferrer" className="text-indigo-600 dark:text-indigo-400 underline font-mono">
+              <a href="/api/openapi.json" target="_blank" rel="noreferrer" className="text-emerald-700 dark:text-lime-400 underline font-mono">
                 /api/openapi.json
               </a>
             </p>
@@ -108,10 +108,10 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
                 key={s.id}
                 type="button"
                 onClick={() => setActiveSection(s.id)}
-                className={`w-full text-left px-3 py-2 text-xs font-medium rounded-lg transition-colors ${
+                className={`w-full text-left px-3 py-2 text-xs rounded-lg transition-colors ${
                   activeSection === s.id
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    ? 'bg-lime-400 text-slate-950 font-semibold'
+                    : 'font-medium text-slate-600 dark:text-slate-400 hover:bg-amber-50 dark:hover:bg-slate-800'
                 }`}
               >
                 {s.title}
@@ -122,7 +122,7 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
           <div className="lg:col-span-9 p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-5 text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
             {activeSection === 'getting-started' && (
               <div className="space-y-3">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-lime-400">
                   <BookOpen className="w-4 h-4" /> Getting Started
                 </div>
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
@@ -230,7 +230,7 @@ const expected = crypto.createHmac('sha256', signingSecret)
 
             {activeSection === 'meta-review' && (
               <div className="space-y-4">
-                <div className="inline-flex items-center gap-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                <div className="inline-flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
                   <ShieldCheck className="w-4 h-4" /> Meta App Review Readiness
                 </div>
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
@@ -331,7 +331,7 @@ const expected = crypto.createHmac('sha256', signingSecret)
                   <button
                     type="submit"
                     disabled={running}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
                   >
                     <Play className="w-3.5 h-3.5" />
                     {running ? 'Sending...' : 'Execute Request'}

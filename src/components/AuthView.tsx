@@ -75,7 +75,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col justify-between p-6">
+    <div className="min-h-screen bg-stone-50 dark:bg-zinc-950 flex flex-col justify-between p-6">
       <div className="max-w-6xl w-full mx-auto flex items-center justify-between">
         <button
           type="button"
@@ -168,7 +168,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Alex Mokoena"
-                className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-lime-500"
               />
             </div>
           )}
@@ -183,7 +183,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="developer@company.com"
-              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-lime-500"
             />
           </div>
 
@@ -197,7 +197,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
                   <button
                     type="button"
                     onClick={() => setMode('reset')}
-                    className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+                    className="text-xs text-emerald-700 dark:text-lime-400 hover:underline"
                   >
                     Forgot password?
                   </button>
@@ -210,7 +210,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-lime-500"
               />
             </div>
           )}
@@ -221,15 +221,15 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
                 type="checkbox"
                 checked={popiaAccepted}
                 onChange={(e) => setPopiaAccepted(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                className="mt-0.5 rounded border-slate-300 text-lime-600 focus:ring-lime-500"
               />
               <span>
                 I acknowledge the draft{' '}
-                <button type="button" onClick={() => onOpenLegal('privacy')} className="text-indigo-600 dark:text-indigo-400 underline">
+                <button type="button" onClick={() => onOpenLegal('privacy')} className="text-emerald-700 dark:text-lime-400 underline">
                   Privacy Policy
                 </button>{' '}
                 and{' '}
-                <button type="button" onClick={() => onOpenLegal('terms')} className="text-indigo-600 dark:text-indigo-400 underline">
+                <button type="button" onClick={() => onOpenLegal('terms')} className="text-emerald-700 dark:text-lime-400 underline">
                   Terms of Service
                 </button>
                 .
@@ -240,7 +240,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
           <button
             type="submit"
             disabled={loading}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors disabled:opacity-50"
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 transition-colors disabled:opacity-50"
           >
             <Mail className="w-4 h-4" />
             {loading
@@ -260,7 +260,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
               <button
                 type="button"
                 onClick={() => setMode('signup')}
-                className="text-indigo-600 dark:text-indigo-400 font-medium hover:underline"
+                className="text-emerald-700 dark:text-lime-400 font-medium hover:underline"
               >
                 Create an account
               </button>
@@ -271,7 +271,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
               <button
                 type="button"
                 onClick={() => setMode('signin')}
-                className="text-indigo-600 dark:text-indigo-400 font-medium hover:underline"
+                className="text-emerald-700 dark:text-lime-400 font-medium hover:underline"
               >
                 Sign in
               </button>

@@ -159,9 +159,9 @@ export function LandingPage({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen bg-stone-50 dark:bg-zinc-950 text-slate-900 dark:text-slate-100">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="sticky top-0 z-30 bg-slate-50/90 dark:bg-slate-950/90 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+      <header className="sticky top-0 z-30 bg-stone-50/90 dark:bg-zinc-950/90 backdrop-blur border-b border-stone-200 dark:border-zinc-800">
         <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
           <a href="#top" className="whitespace-nowrap shrink-0">
             <BrandMark />
@@ -193,7 +193,7 @@ export function LandingPage({
             <button
               type="button"
               onClick={onGetStarted}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap shrink-0"
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 transition-colors whitespace-nowrap shrink-0"
             >
               {isAuthenticated ? 'Open Console' : 'Get Started'}
             </button>
@@ -205,7 +205,7 @@ export function LandingPage({
         {/* Hero Section */}
         <section className="max-w-7xl mx-auto px-6 pt-16 pb-20 grid lg:grid-cols-12 gap-12 items-stretch">
           <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
-            <div className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
+            <div className="text-xs font-semibold text-emerald-700 dark:text-lime-400">
               Connect once. Build anything. · Multi-tenant integration infrastructure
             </div>
             <h1 className="text-4xl sm:text-5xl lg:text-[3.5rem] font-bold tracking-tight leading-[1.08] text-balance text-slate-900 dark:text-slate-50">
@@ -218,7 +218,7 @@ export function LandingPage({
               <button
                 type="button"
                 onClick={onGetStarted}
-                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 transition-colors whitespace-nowrap"
               >
                 {isAuthenticated ? 'Go to Dashboard' : 'Start Building'}
                 <ArrowRight className="w-4 h-4" />
@@ -226,7 +226,7 @@ export function LandingPage({
               <button
                 type="button"
                 onClick={onOpenDocsPreview}
-                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium rounded-lg border border-amber-300 dark:border-amber-700/70 bg-amber-50/70 dark:bg-amber-950/30 text-slate-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-950/50 transition-colors whitespace-nowrap"
               >
                 Developer Documentation
               </button>
@@ -234,10 +234,10 @@ export function LandingPage({
           </div>
 
           <div className="lg:col-span-6 flex">
-            <div className="w-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 flex items-center justify-center min-h-[320px]">
+            <div className="w-full rounded-xl overflow-hidden border border-stone-200 dark:border-zinc-800 bg-zinc-900 flex items-center justify-center min-h-[320px]">
               {!heroImgFailed ? (
                 <img
-                  src="/src/assets/images/konnector_topology_hero_1796917278489.jpg"
+                  src="/src/assets/images/konnector_topology_hero_1796930989665.jpg"
                   alt="Konnector interconnected message routing topology"
                   referrerPolicy="no-referrer"
                   onError={() => setHeroImgFailed(true)}
@@ -245,7 +245,7 @@ export function LandingPage({
                 />
               ) : (
                 <div className="p-8 text-center space-y-2 text-slate-300">
-                  <Layers className="w-10 h-10 mx-auto text-indigo-400" />
+                  <Layers className="w-10 h-10 mx-auto text-lime-400" />
                   <p className="text-sm font-medium">Konnector Multi-Tenant Adapter Pipeline</p>
                 </div>
               )}
@@ -266,16 +266,16 @@ export function LandingPage({
             </div>
 
             <div className="grid md:grid-cols-2 gap-6">
-              <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 space-y-3">
-                <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+              <div className="p-6 rounded-xl border border-lime-300/70 dark:border-lime-900/60 bg-lime-50/50 dark:bg-zinc-950 space-y-3">
+                <div className="text-xs font-semibold text-emerald-700 dark:text-lime-400">
                   Outbound Request Pipeline
                 </div>
                 <p className="text-sm font-mono text-slate-700 dark:text-slate-300 leading-relaxed">
                   External Apps → Konnector REST API → API Key Auth &amp; Rate Limit → Workspace Resolution → Standardized Adapter → Direct Provider API
                 </p>
               </div>
-              <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 space-y-3">
-                <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+              <div className="p-6 rounded-xl border border-amber-300/70 dark:border-amber-900/60 bg-amber-50/50 dark:bg-zinc-950 space-y-3">
+                <div className="text-xs font-semibold text-amber-700 dark:text-amber-300">
                   Inbound Webhook Gateway
                 </div>
                 <p className="text-sm font-mono text-slate-700 dark:text-slate-300 leading-relaxed">
@@ -288,27 +288,31 @@ export function LandingPage({
               {[
                 {
                   icon: Layers,
+                  color: 'text-emerald-600 dark:text-lime-400',
                   title: 'Multi-tenant isolation',
                   desc: 'Strict workspace separation across Firestore rules, API keys, contacts, and credentials.',
                 },
                 {
                   icon: MessageSquare,
+                  color: 'text-amber-600 dark:text-amber-300',
                   title: 'Direct WhatsApp Cloud API',
                   desc: 'Zero intermediary BSP markup. Supports manual credentials and Embedded Signup architecture.',
                 },
                 {
                   icon: KeyRound,
+                  color: 'text-orange-600 dark:text-orange-400',
                   title: 'Cryptographic API keys',
                   desc: 'SHA-256 hashed keys with test/production prefixes, scopes, expiry, and IP allowlists.',
                 },
                 {
                   icon: Webhook,
+                  color: 'text-rose-600 dark:text-rose-400',
                   title: 'Reliable webhook relay',
                   desc: 'SSRF-guarded HTTPS delivery, HMAC request signing, exponential backoff retries, and logs.',
                 },
               ].map((item) => (
-                <div key={item.title} className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
-                  <item.icon className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                <div key={item.title} className="p-5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 space-y-2.5">
+                  <item.icon className={`w-5 h-5 ${item.color}`} />
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{item.title}</h3>
                   <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{item.desc}</p>
                 </div>
@@ -329,33 +333,49 @@ export function LandingPage({
           </div>
 
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
-            {PROVIDER_CATALOG.map((provider) => (
-              <div
-                key={provider.id}
-                className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between space-y-4"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{provider.name}</h3>
-                    <span
-                      className={`text-xs font-medium ${
-                        provider.implemented
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {provider.implemented ? 'Available' : 'Coming soon'}
-                    </span>
+            {PROVIDER_CATALOG.map((provider) => {
+              const catAccent =
+                provider.category === 'Messaging'
+                  ? 'text-emerald-700 dark:text-lime-400'
+                  : provider.category === 'Social'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : provider.category === 'Communication'
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : provider.category === 'Intelligence'
+                        ? 'text-fuchsia-700 dark:text-fuchsia-400'
+                        : 'text-orange-600 dark:text-orange-400';
+              return (
+                <div
+                  key={provider.id}
+                  className={`p-5 rounded-xl border bg-white dark:bg-zinc-900 flex flex-col justify-between space-y-4 ${
+                    provider.implemented
+                      ? 'border-lime-400/80 dark:border-lime-500/50'
+                      : 'border-stone-200 dark:border-zinc-800'
+                  }`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{provider.name}</h3>
+                      <span
+                        className={`text-xs font-medium ${
+                          provider.implemented
+                            ? 'text-emerald-700 dark:text-lime-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {provider.implemented ? 'Available' : 'Coming soon'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {provider.description}
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {provider.description}
-                  </p>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 pt-2 border-t border-stone-100 dark:border-zinc-800">
+                    <span className={`font-medium ${catAccent}`}>{provider.category}</span> · {provider.capabilities.slice(0, 2).join(' · ')}
+                  </div>
                 </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  {provider.category} · {provider.capabilities.slice(0, 2).join(' · ')}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 
@@ -385,9 +405,9 @@ export function LandingPage({
                       key={lang}
                       type="button"
                       onClick={() => setSelectedLang(lang)}
-                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                         selectedLang === lang
-                          ? 'bg-indigo-600 text-white'
+                          ? 'bg-lime-400 text-slate-950'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -400,7 +420,7 @@ export function LandingPage({
                   onClick={copySnippet}
                   className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white whitespace-nowrap shrink-0"
                 >
-                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
                   {copied ? 'Copied' : 'Copy'}
                 </button>
               </div>
@@ -414,10 +434,10 @@ export function LandingPage({
         {/* Security Overview */}
         <section id="security" className="max-w-7xl mx-auto px-6 py-20 grid lg:grid-cols-12 gap-12 items-center">
           <div className="lg:col-span-5">
-            <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900">
+            <div className="rounded-xl overflow-hidden border border-stone-200 dark:border-zinc-800 bg-stone-100 dark:bg-zinc-900">
               {!vaultImgFailed ? (
                 <img
-                  src="/src/assets/images/konnector_security_vault_1796917282076.jpg"
+                  src="/src/assets/images/konnector_security_vault_1796930988799.jpg"
                   alt="Konnector cryptographic vault and relay architecture"
                   referrerPolicy="no-referrer"
                   onError={() => setVaultImgFailed(true)}
@@ -425,7 +445,7 @@ export function LandingPage({
                 />
               ) : (
                 <div className="p-12 text-center text-slate-500">
-                  <Lock className="w-10 h-10 mx-auto mb-2 text-indigo-500" />
+                  <Lock className="w-10 h-10 mx-auto mb-2 text-amber-500" />
                   <p className="text-sm font-medium">Server-side credential isolation</p>
                 </div>
               )}
@@ -443,24 +463,28 @@ export function LandingPage({
               {[
                 {
                   title: 'AES-256-GCM Secret Vault',
+                  accent: 'text-emerald-600 dark:text-lime-400',
                   body: 'Meta access tokens and app secrets stay encrypted on the backend and are never sent to browser clients.',
                 },
                 {
                   title: 'Hardened Firestore Rules',
+                  accent: 'text-amber-600 dark:text-amber-300',
                   body: 'Workspace membership, RBAC roles, email verification, and PII isolation are enforced on every document read and write.',
                 },
                 {
                   title: 'HMAC & SSRF Guardrails',
+                  accent: 'text-orange-600 dark:text-orange-400',
                   body: 'Incoming Meta webhooks verify X-Hub-Signature-256; outgoing client webhooks block private IPs and sign payloads.',
                 },
                 {
                   title: 'POPIA & Data Retention',
+                  accent: 'text-rose-600 dark:text-rose-400',
                   body: 'Configurable retention days, channel disconnection, workspace deletion, export tools, and Meta data deletion callbacks.',
                 },
               ].map((s) => (
-                <div key={s.title} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-1.5">
+                <div key={s.title} className="p-4 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 space-y-1.5">
                   <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <ShieldCheck className={`w-4 h-4 ${s.accent}`} />
                     {s.title}
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{s.body}</p>

@@ -70,7 +70,7 @@ export function TemplatesView() {
           <button
             type="button"
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 self-start"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 self-start"
           >
             <Plus className="w-4 h-4" />
             New Template
@@ -131,7 +131,7 @@ export function TemplatesView() {
           <button
             type="submit"
             disabled={saving}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white"
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
           >
             {saving ? 'Saving...' : 'Create Template'}
           </button>
@@ -151,7 +151,7 @@ export function TemplatesView() {
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="inline-flex items-center gap-2 text-sm font-semibold font-mono text-slate-900 dark:text-slate-100">
-                  <FileText className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <FileText className="w-4 h-4 text-amber-600 dark:text-amber-300" />
                   {tpl.name}
                 </div>
                 <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{tpl.status}</span>

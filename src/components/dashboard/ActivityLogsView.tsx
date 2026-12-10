@@ -37,7 +37,7 @@ export function ActivityLogsView() {
               ) : (
                 bundle.auditLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="py-3 px-4 font-mono font-medium text-indigo-600 dark:text-indigo-400">
+                    <td className="py-3 px-4 font-mono font-medium text-emerald-700 dark:text-lime-400">
                       {log.action}
                     </td>
                     <td className="py-3 px-4">{log.actorName}</td>

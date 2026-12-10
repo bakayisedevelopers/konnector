@@ -151,7 +151,7 @@ export function SettingsView() {
         {canEdit && (
           <button
             type="submit"
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
           >
             <Save className="w-3.5 h-3.5" /> Save Settings
           </button>

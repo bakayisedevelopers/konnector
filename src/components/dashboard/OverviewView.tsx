@@ -83,6 +83,8 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
               value: String(connectedIntegrations.length),
               sub: `${bundle.integrations.length} total configured`,
               icon: Globe,
+              iconColor: 'text-emerald-600 dark:text-lime-400',
+              hoverBorder: 'hover:border-lime-500 dark:hover:border-lime-400',
               action: () => onNavigate('integrations'),
             },
             {
@@ -90,6 +92,8 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
               value: `${totals.sent} / ${totals.received}`,
               sub: `Delivery rate ${deliveryRate}`,
               icon: MessageSquare,
+              iconColor: 'text-amber-600 dark:text-amber-300',
+              hoverBorder: 'hover:border-amber-400 dark:hover:border-amber-400',
               action: () => onNavigate('inbox'),
             },
             {
@@ -97,6 +101,8 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
               value: `${totals.apiRequests} / ${totals.webhooks}`,
               sub: `${bundle.apiKeys.filter((k) => k.status === 'active').length} active API keys`,
               icon: KeyRound,
+              iconColor: 'text-orange-600 dark:text-orange-400',
+              hoverBorder: 'hover:border-orange-400 dark:hover:border-orange-400',
               action: () => onNavigate('api-keys'),
             },
             {
@@ -104,6 +110,8 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
               value: formattedCost,
               sub: 'Estimated rate card · Not a Meta invoice',
               icon: Activity,
+              iconColor: 'text-rose-600 dark:text-rose-400',
+              hoverBorder: 'hover:border-rose-400 dark:hover:border-rose-400',
               action: () => onNavigate('usage'),
             },
           ].map((kpi) => (
@@ -111,11 +119,11 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
               key={kpi.label}
               type="button"
               onClick={kpi.action}
-              className="text-left p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-400 dark:hover:border-indigo-500 transition-colors space-y-2"
+              className={`text-left p-5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 ${kpi.hoverBorder} transition-colors space-y-2`}
             >
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>{kpi.label}</span>
-                <kpi.icon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <kpi.icon className={`w-4 h-4 ${kpi.iconColor}`} />
               </div>
               <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50">
                 {kpi.value}
@@ -144,14 +152,14 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
             <button
               type="button"
               onClick={() => onNavigate('usage')}
-              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+              className="text-xs font-medium text-emerald-700 dark:text-lime-400 hover:underline"
             >
               Detailed Report
             </button>
           </div>
 
           {recentDates.length === 0 ? (
-            <div className="h-44 flex flex-col items-center justify-center text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-2">
+            <div className="h-44 flex flex-col items-center justify-center text-center border border-dashed border-stone-200 dark:border-zinc-800 rounded-lg p-6 space-y-2">
               <p className="text-sm font-medium text-slate-700 dark:text-slate-300">No message traffic recorded yet</p>
               <p className="text-xs text-slate-500 max-w-sm">
                 Connect a WhatsApp Cloud API channel or test integration and send your first message to populate real-time usage trends.
@@ -159,22 +167,28 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
               <button
                 type="button"
                 onClick={() => onNavigate('integrations')}
-                className="mt-1 px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                className="mt-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
               >
                 Configure WhatsApp
               </button>
             </div>
           ) : (
             <div className="h-44 flex items-end gap-3 pt-4">
-              {recentDates.map((rec) => {
+              {recentDates.map((rec, idx) => {
                 const total = rec.outgoingMessages + rec.incomingMessages;
                 const heightPct = Math.max(8, Math.round((total / maxBar) * 100));
+                const barTone =
+                  idx % 3 === 0
+                    ? 'bg-gradient-to-t from-emerald-500 to-lime-400'
+                    : idx % 3 === 1
+                      ? 'bg-gradient-to-t from-amber-500 to-yellow-300'
+                      : 'bg-gradient-to-t from-orange-500 to-amber-300';
                 return (
                   <div key={rec.id} className="flex-1 flex flex-col items-center gap-2">
                     <div className="text-[11px] font-mono tabular-nums text-slate-500">{total}</div>
-                    <div className="w-full bg-slate-100 dark:bg-slate-800 rounded-md h-28 flex items-end overflow-hidden">
+                    <div className="w-full bg-stone-100 dark:bg-zinc-800 rounded-md h-28 flex items-end overflow-hidden">
                       <div
-                        className="w-full bg-indigo-600 dark:bg-indigo-500 rounded-md transition-all"
+                        className={`w-full ${barTone} rounded-md transition-all`}
                         style={{ height: `${heightPct}%` }}
                       />
                     </div>
@@ -195,7 +209,7 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
             <button
               type="button"
               onClick={() => onNavigate('integrations')}
-              className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+              className="text-xs font-medium text-emerald-700 dark:text-lime-400 hover:underline"
             >
               Manage
             </button>
@@ -241,7 +255,7 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
             <button
               type="button"
               onClick={() => onNavigate('webhooks')}
-              className="text-indigo-600 dark:text-indigo-400 hover:underline"
+              className="text-emerald-700 dark:text-lime-400 hover:underline"
             >
               Inspect logs
             </button>
@@ -258,7 +272,7 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
           <button
             type="button"
             onClick={() => onNavigate('logs')}
-            className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+            className="text-xs font-medium text-emerald-700 dark:text-lime-400 hover:underline"
           >
             View All Logs
           </button>

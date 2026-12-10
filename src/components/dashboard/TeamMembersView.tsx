@@ -126,7 +126,7 @@ export function TeamMembersView() {
           </div>
           <button
             type="submit"
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
           >
             <Plus className="w-4 h-4" /> Add Member
           </button>
@@ -135,7 +135,7 @@ export function TeamMembersView() {
 
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold flex items-center gap-2">
-          <Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          <Users className="w-4 h-4 text-emerald-700 dark:text-lime-400" />
           Workspace Directory ({bundle.members.length})
         </div>
         <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
@@ -149,7 +149,7 @@ export function TeamMembersView() {
               </div>
               <div className="flex items-center gap-3">
                 {m.role === 'Owner' || !canManage ? (
-                  <span className="font-semibold text-indigo-600 dark:text-indigo-400">{m.role}</span>
+                  <span className="font-semibold text-emerald-700 dark:text-lime-400">{m.role}</span>
                 ) : (
                   <>
                     <select

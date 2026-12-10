@@ -64,7 +64,7 @@ export function ContactsView() {
           <button
             type="button"
             onClick={() => setShowAdd((v) => !v)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 self-start"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 self-start"
           >
             <Plus className="w-4 h-4" />
             Add Contact
@@ -98,7 +98,7 @@ export function ContactsView() {
               className="px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
           </div>
-          <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white">
+          <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300">
             Save Contact
           </button>
         </form>
@@ -155,7 +155,7 @@ export function ContactsView() {
                         <button
                           type="button"
                           onClick={() => toggleOptIn(c)}
-                          className="text-indigo-600 dark:text-indigo-400 hover:underline"
+                          className="text-emerald-700 dark:text-lime-400 hover:underline"
                         >
                           Toggle Opt-in
                         </button>

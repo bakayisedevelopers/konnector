@@ -52,7 +52,7 @@ export function OnboardingWizard() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col justify-between p-6">
+    <div className="min-h-screen bg-stone-50 dark:bg-zinc-950 flex flex-col justify-between p-6">
       <div className="max-w-5xl w-full mx-auto flex items-center justify-between">
         <BrandMark />
         <button
@@ -66,7 +66,7 @@ export function OnboardingWizard() {
 
       <div className="w-full max-w-lg mx-auto my-12 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-6">
         <div className="space-y-1.5">
-          <div className="inline-flex items-center gap-2 text-xs font-medium text-indigo-600 dark:text-indigo-400">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-lime-400">
             <Building2 className="w-4 h-4" />
             Workspace Setup
           </div>
@@ -125,7 +125,7 @@ export function OnboardingWizard() {
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Karoo Logistics Group"
-              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-lime-500"
             />
           </div>
 
@@ -196,7 +196,7 @@ export function OnboardingWizard() {
               type="checkbox"
               checked={isReviewWorkspace}
               onChange={(e) => setIsReviewWorkspace(e.target.checked)}
-              className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              className="mt-0.5 rounded border-slate-300 text-lime-600 focus:ring-lime-500"
             />
             <span>
               Mark as dedicated Meta App Review test workspace (pre-loads App Review verification checklist).
@@ -206,7 +206,7 @@ export function OnboardingWizard() {
           <button
             type="submit"
             disabled={loading || !user?.emailVerified}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors disabled:opacity-50"
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 transition-colors disabled:opacity-50"
           >
             <CheckCircle2 className="w-4 h-4" />
             {loading ? 'Provisioning Workspace...' : 'Create Workspace'}

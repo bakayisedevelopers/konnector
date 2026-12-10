@@ -112,7 +112,7 @@ export function WebhooksView() {
           <button
             type="button"
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 self-start"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 self-start"
           >
             <Plus className="w-4 h-4" />
             Add Endpoint
@@ -123,7 +123,7 @@ export function WebhooksView() {
       {/* Incoming Meta Webhook Endpoint */}
       <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="inline-flex items-center gap-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-lime-400">
             <ShieldCheck className="w-4 h-4" /> Incoming Meta Cloud API Webhook Gateway
           </div>
           <div className="font-mono text-xs text-slate-700 dark:text-slate-300">
@@ -141,7 +141,7 @@ export function WebhooksView() {
         </div>
       )}
       {statusMsg && (
-        <div className="p-3 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 text-xs text-indigo-700 dark:text-indigo-300">
+        <div className="p-3 rounded-lg bg-lime-50 dark:bg-lime-950/40 border border-lime-300 dark:border-lime-800 text-xs text-emerald-800 dark:text-lime-300">
           {statusMsg}
         </div>
       )}
@@ -193,7 +193,7 @@ export function WebhooksView() {
                   onClick={() => toggleEvent(ev.id)}
                   className={`p-2 text-left rounded-lg border text-xs ${
                     selectedEvents.includes(ev.id)
-                      ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
+                      ? 'border-lime-500 bg-lime-50 dark:bg-lime-950/40 text-emerald-800 dark:text-lime-300'
                       : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
                   }`}
                 >
@@ -206,7 +206,7 @@ export function WebhooksView() {
           <button
             type="submit"
             disabled={saving}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white"
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
           >
             {saving ? 'Verifying URL & Saving...' : 'Register Webhook'}
           </button>

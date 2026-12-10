@@ -102,10 +102,10 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+    <div className="min-h-screen bg-stone-50 dark:bg-zinc-950 text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
       <aside
-        className={`hidden lg:flex flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 transition-all duration-150 shrink-0 ${
+        className={`hidden lg:flex flex-col border-r border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 transition-all duration-150 shrink-0 ${
           collapsed ? 'w-[72px]' : 'w-64'
         }`}
       >
@@ -154,10 +154,10 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
                 type="button"
                 onClick={() => selectTab(item.id)}
                 title={collapsed ? item.label : undefined}
-                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs transition-colors whitespace-nowrap ${
                   isActive
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                    ? 'bg-lime-400 text-slate-950 font-semibold'
+                    : 'font-medium text-slate-600 dark:text-slate-400 hover:bg-amber-50 dark:hover:bg-zinc-800 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
@@ -204,10 +204,10 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
                     key={item.id}
                     type="button"
                     onClick={() => selectTab(item.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium ${
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs ${
                       activeTab === item.id
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        ? 'bg-lime-400 text-slate-950 font-semibold'
+                        : 'font-medium text-slate-600 dark:text-slate-400 hover:bg-amber-50 dark:hover:bg-zinc-800'
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" />

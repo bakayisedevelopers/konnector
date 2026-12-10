@@ -136,7 +136,7 @@ export function SuperAdminView() {
         className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4"
       >
         <div className="flex items-center gap-2 text-sm font-semibold">
-          <Sliders className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          <Sliders className="w-4 h-4 text-amber-600 dark:text-amber-300" />
           Platform Feature Flags &amp; Meta Graph API Version
         </div>
         <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
@@ -174,7 +174,7 @@ export function SuperAdminView() {
             />
           </div>
         </div>
-        <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white">
+        <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300">
           Save Platform Flags
         </button>
       </form>

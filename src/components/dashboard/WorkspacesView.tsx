@@ -41,7 +41,7 @@ export function WorkspacesView() {
         <button
           type="button"
           onClick={() => setShowCreate((v) => !v)}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 self-start"
+          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 self-start"
         >
           <Plus className="w-4 h-4" />
           New Workspace
@@ -102,7 +102,7 @@ export function WorkspacesView() {
             <button
               type="submit"
               disabled={creating}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
             >
               {creating ? 'Creating...' : 'Create Workspace'}
             </button>
@@ -125,18 +125,18 @@ export function WorkspacesView() {
               key={ws.id}
               className={`p-5 rounded-xl border bg-white dark:bg-slate-900 flex flex-col justify-between space-y-4 ${
                 isActive
-                  ? 'border-indigo-500 ring-1 ring-indigo-500'
+                  ? 'border-lime-500 ring-1 ring-lime-500'
                   : 'border-slate-200 dark:border-slate-800'
               }`}
             >
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    <Building2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <Building2 className="w-4 h-4 text-emerald-700 dark:text-lime-400" />
                     {ws.name}
                   </div>
                   {isActive && (
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-lime-400">
                       <Check className="w-3.5 h-3.5" /> Active
                     </span>
                   )}

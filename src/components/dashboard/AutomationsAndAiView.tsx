@@ -130,7 +130,7 @@ export function AutomationsAndAiView({ section }: { section: 'automations' | 'ai
             </div>
             <button
               type="submit"
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
             >
               <Plus className="w-4 h-4" /> Add Draft Rule
             </button>
@@ -147,7 +147,7 @@ export function AutomationsAndAiView({ section }: { section: 'automations' | 'ai
               <div key={r.id} className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="inline-flex items-center gap-2 text-sm font-semibold">
-                    <Workflow className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <Workflow className="w-4 h-4 text-emerald-700 dark:text-lime-400" />
                     {r.name}
                   </div>
                   <div className="text-xs font-mono text-slate-500">
@@ -256,7 +256,7 @@ export function AutomationsAndAiView({ section }: { section: 'automations' | 'ai
           <button
             type="submit"
             disabled={!policyAck}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white disabled:opacity-40"
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 disabled:opacity-40"
           >
             Save Agent Draft (Disabled by Default)
           </button>
@@ -268,7 +268,7 @@ export function AutomationsAndAiView({ section }: { section: 'automations' | 'ai
           <div key={agent.id} className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-2 text-sm font-semibold">
-                <Bot className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <Bot className="w-4 h-4 text-fuchsia-600 dark:text-fuchsia-400" />
                 {agent.name}
               </span>
               <span className="text-xs text-slate-500">{agent.enabled ? 'Active' : 'Disabled'}</span>
