@@ -1,0 +1,466 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Publicly scoped user display metadata within Konnector workspaces.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "defaultWorkspaceId": { "type": "string", "maxLength": 128 },
+        "themePreference": { "type": "string", "enum": ["light", "dark", "system"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Isolated PII and POPIA privacy compliance record for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "popiaConsentAt": { "type": "string", "format": "date-time" },
+        "dataRetentionDays": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Multi-tenant business workspace isolating integrations, messaging, API keys, and webhooks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-z0-9\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "industry": { "type": "string", "maxLength": 80 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 4 },
+        "currency": { "type": "string", "enum": ["ZAR", "USD"] },
+        "environmentMode": { "type": "string", "enum": ["development", "test", "production"] },
+        "status": { "type": "string", "enum": ["active", "pending_approval", "suspended"] },
+        "isReviewWorkspace": { "type": "boolean" },
+        "dataRetentionDays": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "ownerId", "currency", "environmentMode", "status", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Workspace membership and role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["Owner", "Administrator", "Developer", "Agent", "Viewer"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "Integration": {
+      "title": "Integration",
+      "description": "Workspace integration metadata without sensitive credentials.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["whatsapp", "instagram", "messenger", "telegram", "facebook_pages", "tiktok", "linkedin", "x", "email", "sms", "ai_agents", "custom_api"] },
+        "label": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "onboardingMethod": { "type": "string", "enum": ["manual", "embedded_signup", "test_simulation"] },
+        "mode": { "type": "string", "enum": ["development", "test", "production"] },
+        "status": { "type": "string", "enum": ["not_connected", "connected", "pending_authorization", "action_required", "disconnected", "coming_soon"] },
+        "wabaId": { "type": "string", "maxLength": 128 },
+        "phoneNumberId": { "type": "string", "maxLength": 128 },
+        "displayPhoneNumber": { "type": "string", "maxLength": 40 },
+        "metaAppId": { "type": "string", "maxLength": 128 },
+        "graphApiVersion": { "type": "string", "maxLength": 16 },
+        "hasStoredCredentials": { "type": "boolean" },
+        "healthStatus": { "type": "string", "enum": ["healthy", "degraded", "offline", "unconfigured"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "provider", "label", "onboardingMethod", "mode", "status", "hasStoredCredentials", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "External messaging contact isolated per workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "channel": { "type": "string", "enum": ["whatsapp"] },
+        "optInStatus": { "type": "string", "enum": ["opted_in", "opted_out", "pending"] },
+        "tags": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "name", "phone", "channel", "optInStatus", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Unified inbox conversation thread with 24-hour customer service window tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "integrationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "contactId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "contactName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "contactPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "channel": { "type": "string", "enum": ["whatsapp"] },
+        "status": { "type": "string", "enum": ["open", "pending", "resolved", "closed"] },
+        "assignedToUid": { "type": "string", "maxLength": 128 },
+        "unreadCount": { "type": "number" },
+        "lastMessagePreview": { "type": "string", "maxLength": 500 },
+        "customerServiceWindowExpiresAt": { "type": "string", "maxLength": 64 },
+        "tags": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "integrationId", "contactId", "contactName", "contactPhone", "channel", "status", "unreadCount", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Message inside a workspace conversation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "direction": { "type": "string", "enum": ["inbound", "outbound"] },
+        "type": { "type": "string", "enum": ["text", "image", "video", "audio", "document", "location", "interactive_buttons", "interactive_list", "template"] },
+        "text": { "type": "string", "maxLength": 4096 },
+        "templateName": { "type": "string", "maxLength": 128 },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["queued", "sent", "delivered", "read", "failed"] },
+        "providerMessageId": { "type": "string", "maxLength": 200 },
+        "isSimulated": { "type": "boolean" },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "conversationId", "direction", "type", "status", "isSimulated", "createdAt"]
+    },
+    "InternalNote": {
+      "title": "InternalNote",
+      "description": "Internal team note attached to a conversation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "conversationId", "authorUid", "authorName", "body", "createdAt"]
+    },
+    "Template": {
+      "title": "Template",
+      "description": "WhatsApp approved message template record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-z0-9_]+$" },
+        "category": { "type": "string", "enum": ["UTILITY", "MARKETING", "AUTHENTICATION"] },
+        "language": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "bodyText": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "headerText": { "type": "string", "maxLength": 120 },
+        "footerText": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["APPROVED", "PENDING", "REJECTED", "DRAFT"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "name", "category", "language", "bodyText", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ApiKeyMeta": {
+      "title": "ApiKeyMeta",
+      "description": "Non-secret metadata for an external developer API key (hashes are server-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "environment": { "type": "string", "enum": ["test", "production"] },
+        "keyPrefix": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "scopes": { "type": "array" },
+        "ipAllowlist": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "revoked", "expired"] },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "lastUsedAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "name", "environment", "keyPrefix", "scopes", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "WebhookEndpoint": {
+      "title": "WebhookEndpoint",
+      "description": "External client HTTPS webhook registration (signing secret is server-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "url": { "type": "string", "minLength": 10, "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 200 },
+        "events": { "type": "array" },
+        "enabled": { "type": "boolean" },
+        "signingSecretHint": { "type": "string", "maxLength": 24 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "url", "events", "enabled", "createdBy", "createdAt", "updatedAt"]
+    },
+    "WebhookDelivery": {
+      "title": "WebhookDelivery",
+      "description": "Outgoing client webhook delivery log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "webhookId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "event": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["delivered", "retrying", "failed"] },
+        "httpStatus": { "type": "number" },
+        "attempts": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "webhookId", "event", "status", "attempts", "createdAt"]
+    },
+    "UsageRecord": {
+      "title": "UsageRecord",
+      "description": "Workspace messaging & API usage metrics with estimated cost.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "channel": { "type": "string", "maxLength": 32 },
+        "category": { "type": "string", "enum": ["UTILITY", "MARKETING", "AUTHENTICATION", "SERVICE"] },
+        "incomingMessages": { "type": "number" },
+        "outgoingMessages": { "type": "number" },
+        "deliveredMessages": { "type": "number" },
+        "failedMessages": { "type": "number" },
+        "apiRequests": { "type": "number" },
+        "webhookDeliveries": { "type": "number" },
+        "estimatedCostUsd": { "type": "number" },
+        "estimatedCostZar": { "type": "number" },
+        "isSimulated": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "date", "channel", "category", "incomingMessages", "outgoingMessages", "deliveredMessages", "failedMessages", "apiRequests", "webhookDeliveries", "estimatedCostUsd", "estimatedCostZar", "isSimulated", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable workspace audit trail.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "resourceType": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "resourceId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "actorUid", "actorName", "action", "resourceType", "summary", "createdAt"]
+    },
+    "AutomationRule": {
+      "title": "AutomationRule",
+      "description": "Extensible workflow automation definition (disabled by default).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "trigger": { "type": "string", "enum": ["message.received", "booking.created", "order.updated", "appointment.reminder", "lead.captured"] },
+        "actionType": { "type": "string", "enum": ["auto_reply", "route_agent", "escalate_human", "webhook_call", "ai_agent"] },
+        "enabled": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "name", "trigger", "actionType", "enabled", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AiAgentConfig": {
+      "title": "AiAgentConfig",
+      "description": "Optional AI agent configuration (disabled by default until configured).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "provider": { "type": "string", "enum": ["gemini", "openai", "anthropic", "custom"] },
+        "model": { "type": "string", "maxLength": 80 },
+        "systemInstructions": { "type": "string", "maxLength": 2000 },
+        "enabled": { "type": "boolean" },
+        "policyAcknowledged": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "name", "provider", "enabled", "policyAcknowledged", "createdBy", "createdAt", "updatedAt"]
+    },
+    "BillingAccount": {
+      "title": "BillingAccount",
+      "description": "Future billing and plan entitlements record (MVP feature-flagged).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "plan": { "type": "string", "enum": ["mvp_preview", "starter", "growth", "enterprise"] },
+        "billingEnabled": { "type": "boolean" },
+        "monthlyMessageLimit": { "type": "number" },
+        "promotionalCreditsUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "workspaceId", "plan", "billingEnabled", "monthlyMessageLimit", "updatedAt"]
+    },
+    "ProviderPricing": {
+      "title": "ProviderPricing",
+      "description": "Configurable provider pricing table managed by Super Administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "maxLength": 32 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "category": { "type": "string", "enum": ["UTILITY", "MARKETING", "AUTHENTICATION", "SERVICE"] },
+        "rateUsd": { "type": "number" },
+        "usdToZarRate": { "type": "number" },
+        "freeTierAllowance": { "type": "number" },
+        "effectiveDate": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "provider", "countryCode", "category", "rateUsd", "usdToZarRate", "freeTierAllowance", "effectiveDate", "updatedAt"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Global Konnector feature flags and provider rollout configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "embeddedSignupEnabled": { "type": "boolean" },
+        "billingEnabled": { "type": "boolean" },
+        "aiAgentsEnabled": { "type": "boolean" },
+        "metaGraphApiVersion": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "embeddedSignupEnabled", "billingEnabled", "aiAgentsEnabled", "metaGraphApiVersion", "updatedAt"]
+    },
+    "SystemError": {
+      "title": "SystemError",
+      "description": "System error event visible to Super Administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "maxLength": 128 },
+        "service": { "type": "string", "maxLength": 80 },
+        "message": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["info", "warning", "error", "critical"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "service", "message", "severity", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "User profile document"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Owner-only PII and POPIA privacy document"
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Top-level business workspace document"
+    },
+    "/workspaces/{workspaceId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Workspace RBAC membership record"
+    },
+    "/workspaces/{workspaceId}/integrations/{integrationId}": {
+      "schema": { "$ref": "#/entities/Integration" },
+      "description": "Workspace provider integrations (metadata only)"
+    },
+    "/workspaces/{workspaceId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "Workspace CRM contacts"
+    },
+    "/workspaces/{workspaceId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Unified inbox conversations"
+    },
+    "/workspaces/{workspaceId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a conversation"
+    },
+    "/workspaces/{workspaceId}/conversations/{conversationId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/InternalNote" },
+      "description": "Internal team notes on a conversation"
+    },
+    "/workspaces/{workspaceId}/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/Template" },
+      "description": "Message templates per workspace"
+    },
+    "/workspaces/{workspaceId}/api_keys/{keyId}": {
+      "schema": { "$ref": "#/entities/ApiKeyMeta" },
+      "description": "API key metadata per workspace"
+    },
+    "/workspaces/{workspaceId}/webhooks/{webhookId}": {
+      "schema": { "$ref": "#/entities/WebhookEndpoint" },
+      "description": "Outgoing webhook endpoint registrations"
+    },
+    "/workspaces/{workspaceId}/webhook_deliveries/{deliveryId}": {
+      "schema": { "$ref": "#/entities/WebhookDelivery" },
+      "description": "Outgoing webhook delivery logs"
+    },
+    "/workspaces/{workspaceId}/usage_records/{recordId}": {
+      "schema": { "$ref": "#/entities/UsageRecord" },
+      "description": "Usage and cost tracking records"
+    },
+    "/workspaces/{workspaceId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Security and operational audit logs"
+    },
+    "/workspaces/{workspaceId}/automations/{automationId}": {
+      "schema": { "$ref": "#/entities/AutomationRule" },
+      "description": "Workspace automation workflows"
+    },
+    "/workspaces/{workspaceId}/ai_agents/{agentId}": {
+      "schema": { "$ref": "#/entities/AiAgentConfig" },
+      "description": "Optional AI agent configurations"
+    },
+    "/workspaces/{workspaceId}/billing_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/BillingAccount" },
+      "description": "Workspace billing & entitlement configuration"
+    },
+    "/provider_pricing/{pricingId}": {
+      "schema": { "$ref": "#/entities/ProviderPricing" },
+      "description": "Configurable provider pricing table"
+    },
+    "/platform_config/{configId}": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Global platform configuration and feature flags"
+    },
+    "/system_errors/{errorId}": {
+      "schema": { "$ref": "#/entities/SystemError" },
+      "description": "Platform error logs for Super Administrators"
+    }
+  }
+}

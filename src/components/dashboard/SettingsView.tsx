@@ -1,0 +1,194 @@
+import React, { useState } from 'react';
+import { deleteUser } from 'firebase/auth';
+import { Download, Save, Trash2 } from 'lucide-react';
+import { useApp } from '../../contexts/AppContext.tsx';
+import { auth } from '../../lib/firebase.ts';
+import { deleteWorkspaceRecord, logWorkspaceAudit, updateWorkspaceDetails } from '../../lib/firestoreService.ts';
+import { canManageWorkspaceSettings } from '../../shared/constants.ts';
+import type { CurrencyCode, EnvironmentMode } from '../../shared/types.ts';
+
+export function SettingsView() {
+  const { activeWorkspace, activeRole, user, bundle, refreshWorkspaces } = useApp();
+  const [name, setName] = useState(activeWorkspace?.name || '');
+  const [currency, setCurrency] = useState<CurrencyCode>(activeWorkspace?.currency || 'ZAR');
+  const [environmentMode, setEnvironmentMode] = useState<EnvironmentMode>(activeWorkspace?.environmentMode || 'development');
+  const [retentionDays, setRetentionDays] = useState(activeWorkspace?.dataRetentionDays || 365);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!activeWorkspace) return null;
+  const canEdit = canManageWorkspaceSettings(activeRole);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSavedMsg(null);
+    try {
+      await updateWorkspaceDetails(activeWorkspace.id, {
+        name: name.trim(),
+        currency,
+        environmentMode,
+        dataRetentionDays: Number(retentionDays),
+      });
+      await logWorkspaceAudit(activeWorkspace.id, 'workspace.updated', 'workspace', 'Updated workspace settings & retention policy');
+      await refreshWorkspaces();
+      setSavedMsg('Workspace settings saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save workspace settings.');
+    }
+  };
+
+  const handleExportData = () => {
+    const exportPayload = {
+      exportedAt: new Date().toISOString(),
+      workspace: activeWorkspace,
+      integrations: bundle.integrations,
+      contacts: bundle.contacts,
+      conversations: bundle.conversations,
+      templates: bundle.templates,
+      usageRecords: bundle.usageRecords,
+    };
+    const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `konnector-${activeWorkspace.slug}-export.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDeleteWorkspace = async () => {
+    if (activeRole !== 'Owner') return;
+    await deleteWorkspaceRecord(activeWorkspace.id);
+    await refreshWorkspaces();
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!auth.currentUser) return;
+    try {
+      await deleteUser(auth.currentUser);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Recent sign-in required to delete your account.');
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-3xl">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+          Workspace Settings &amp; POPIA Controls
+        </h1>
+        <p className="text-sm text-slate-600 dark:text-slate-400">
+          Manage business configuration, data retention windows, data exports, and account lifecycle.
+        </p>
+      </div>
+
+      {savedMsg && (
+        <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-700 dark:text-emerald-300">
+          {savedMsg}
+        </div>
+      )}
+      {error && (
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
+
+      <form
+        onSubmit={handleSave}
+        className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4"
+      >
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium mb-1">Workspace Name</label>
+            <input
+              type="text"
+              disabled={!canEdit}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-60"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1">Reporting Currency</label>
+            <select
+              disabled={!canEdit}
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value as CurrencyCode)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-60"
+            >
+              <option value="ZAR">ZAR (South African Rand)</option>
+              <option value="USD">USD (US Dollar)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1">Environment Mode</label>
+            <select
+              disabled={!canEdit}
+              value={environmentMode}
+              onChange={(e) => setEnvironmentMode(e.target.value as EnvironmentMode)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-60"
+            >
+              <option value="development">Development</option>
+              <option value="test">Test / Sandbox</option>
+              <option value="production">Production</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1">POPIA Data Retention (Days)</label>
+            <input
+              type="number"
+              min={7}
+              max={3650}
+              disabled={!canEdit}
+              value={retentionDays}
+              onChange={(e) => setRetentionDays(Number(e.target.value))}
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-60"
+            />
+          </div>
+        </div>
+
+        {canEdit && (
+          <button
+            type="submit"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+          >
+            <Save className="w-3.5 h-3.5" /> Save Settings
+          </button>
+        )}
+      </form>
+
+      <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4">
+        <h2 className="text-sm font-semibold">Data Portability &amp; Lifecycle (POPIA)</h2>
+        <p className="text-xs text-slate-600 dark:text-slate-400">
+          Signed-in user: {user?.email}. Export workspace records (excluding encrypted server credentials) or delete your workspace/account.
+        </p>
+        <div className="flex flex-wrap gap-3">
+          <button
+            type="button"
+            onClick={handleExportData}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            <Download className="w-3.5 h-3.5" /> Export Workspace JSON
+          </button>
+          {activeRole === 'Owner' && (
+            <button
+              type="button"
+              onClick={handleDeleteWorkspace}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg text-red-600 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete Workspace
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleDeleteAccount}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg text-red-600 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Delete User Account
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

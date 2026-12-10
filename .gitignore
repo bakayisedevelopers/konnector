@@ -1,0 +1,8 @@
+node_modules
+dist
+build
+.konnector-data
+.env
+functions/lib
+functions/node_modules
+firebase-debug.log

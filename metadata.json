@@ -1,0 +1,6 @@
+{
+  "name": "Konnector",
+  "description": "Unified business integration and developer messaging infrastructure platform. Connect once. Build anything.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
