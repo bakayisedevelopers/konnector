@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en-ZA">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Privacy Policy | Konnector by Bakayise</title>
+  <meta name="description" content="How Bakayise and Konnector handle account, workspace, integration and messaging information.">
+  <link rel="stylesheet" href="/legal.css"><link rel="icon" type="image/png" href="/konnector-meta-app-icon-1024.png">
+</head>
+<body>
+  <header class="top"><div class="top-inner">
+    <a class="brand" href="/" aria-label="Konnector home"><svg viewBox="0 0 28 28" role="img" aria-label=""><defs><linearGradient id="g" x1="0" y1="0" x2="28" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#a3e635"/><stop offset="1" stop-color="#facc15"/></linearGradient></defs><rect width="28" height="28" rx="7" fill="url(#g)"/><path d="M9 8.5 15 14 9 19.5M15 14h4.5" stroke="#0f172a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9" cy="8.5" r="2" fill="#0f172a"/><circle cx="9" cy="19.5" r="2" fill="#0f172a"/><circle cx="19.5" cy="14" r="2.2" fill="#0f172a"/></svg>Konnector</a>
+    <nav class="nav" aria-label="Legal pages"><a aria-current="page" href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Data deletion</a><a href="https://bakayise.com">Bakayise</a></nav>
+  </div></header>
+  <main>
+    <section class="hero"><p class="eyebrow">Bakayise · Konnector</p><h1>Privacy Policy</h1><p class="meta">Effective date: 11 December 2026 · Applies to Konnector at <a href="https://konnector.bakayise.com">konnector.bakayise.com</a></p></section>
+    <article class="card">
+      <h2>1. Who operates Konnector</h2>
+      <p>Konnector is provided by Jabu Msiza, operating an unregistered business trading as Bakayise. Bakayise is the parent trading name and Konnector is its product. The business is not registered as a company. Business address: 17 Iris Street, Witbank 1034, South Africa. Visit <a href="https://bakayise.com">bakayise.com</a> or <a href="https://konnector.bakayise.com">konnector.bakayise.com</a>.</p>
+      <p>This policy describes current Konnector functionality. Under South Africa’s Protection of Personal Information Act, 2013 (POPIA), the business customer that determines why contact and message information is used will generally have responsibilities as the Responsible Party. Konnector processes that workspace information to provide the service. Konnector may separately determine purposes for account administration, security, and service operation. The parties’ exact POPIA roles and contractual arrangements depend on the facts and remain subject to legal review.</p>
+
+      <h2>2. Information handled</h2>
+      <ul>
+        <li><strong>Accounts and access:</strong> Firebase Authentication user identifiers, email addresses and sign-in provider details, workspace membership, roles, and account settings.</li>
+        <li><strong>Workspace records:</strong> business and workspace settings, contacts and phone numbers, conversations and message content, message and delivery identifiers, templates, usage and audit records, API-key metadata, and webhook settings and delivery status.</li>
+        <li><strong>Connected account information:</strong> Meta Business and WhatsApp Business Account identifiers, phone-number identifiers, display details, connection status, and webhook events.</li>
+        <li><strong>Security and diagnostics:</strong> hashed Konnector API keys, encrypted customer integration credentials, request and service diagnostics needed for security, troubleshooting, and operation.</li>
+      </ul>
+
+      <h2>3. Purposes and legal responsibilities</h2>
+      <p>Information is used to provide sign-in and workspace access, connect supported services, receive and route messages and status events, operate customer-configured webhooks, display workspace records, enforce security controls, respond to support requests, and prevent misuse. Business customers are responsible for having the authority and lawful basis to submit contact data, giving required notices, and obtaining and recording any consent required for their communications.</p>
+      <p>For personal information contained in business workspace data, customers must direct data subjects to the responsible business in the first instance. Konnector will assist the customer with requests as the service and applicable arrangements allow. This description is not a claim that Konnector or its customers are certified or fully compliant with POPIA or any other law.</p>
+
+      <h2>4. Service providers and sharing</h2>
+      <p>Konnector uses Google Firebase and Google Cloud for hosting, authentication, database, server functions, and task processing. Meta and WhatsApp receive information when a customer connects or uses their services. A customer-configured webhook destination receives the information that customer directs Konnector to send. If an optional AI feature is configured, relevant prompts or workspace information may be sent to the provider selected for that feature. Each provider’s own terms and privacy notices also apply.</p>
+      <p>Konnector does not give customers other workspaces’ information. Workspace administrators control their team’s access. Information may also be disclosed where required by law or reasonably necessary to protect the service, its users, or their rights.</p>
+
+      <h2>5. Security and international processing</h2>
+      <p>Konnector uses Firebase Authentication and workspace-scoped database rules. Platform credentials are kept server-side in Firebase Secret Manager. Customer Meta tokens are encrypted before backend storage, and Konnector API keys are stored as hashes. Meta webhook signatures are checked before event processing. These safeguards reduce risk but cannot guarantee absolute security.</p>
+      <p>Konnector’s Functions are deployed in Google’s europe-west1 region. The Firestore database location and each provider’s processing locations have not been confirmed for this public notice. Google, Meta, and other providers may process information outside South Africa. Before production use, the operator must confirm applicable cross-border safeguards and document the basis required by POPIA.</p>
+
+      <h2>6. Retention</h2>
+      <p>Workspace settings allow a selected retention period from 7 to 3,650 days; the default is 365 days. A scheduled process identifies records that may have expired and reports aggregate counts, but it is in dry-run mode and does not delete expired records. Unmatched webhook payloads have a separate 30-day diagnostic period, also in dry-run. A retention preference is therefore not an active deletion guarantee.</p>
+      <p>Some minimal deletion-request status, security or operational records may be retained for their stated purpose. Copies already sent to Meta, a customer’s webhook destination, another provider, or a customer’s own systems are outside Konnector’s control. Backups and records that must be retained for a lawful purpose may also remain for the applicable period.</p>
+
+      <h2>7. Your privacy choices and requests</h2>
+      <p>For contact or message data held in a business workspace, contact that business or its workspace administrator first. Workspace administrators can export workspace information in Settings. A verified workspace owner can request workspace deletion after reauthentication and exact-name confirmation. A signed-in user can request account deletion after reauthentication if the account no longer owns a workspace. See <a href="/data-deletion">Data Deletion</a> for the steps and limits.</p>
+      <p>You may ask to access or correct personal information, object to processing, or request deletion where applicable. For privacy requests, contact Jabu Msiza at <a href="mailto:legal.konnector@bakayise.com">legal.konnector@bakayise.com</a>. For product assistance, contact <a href="mailto:support.konnector@bakayise.com">support.konnector@bakayise.com</a>; general Konnector enquiries may be sent to <a href="mailto:konnector@bakayise.com">konnector@bakayise.com</a>. If a request concerns information controlled by a business customer, contact that business or its workspace administrator as well. You may also contact the <a href="https://inforegulator.org.za/complaints/">Information Regulator of South Africa</a> about a POPIA complaint.</p>
+
+      <h2>8. Children and policy updates</h2>
+      <p>Konnector is designed for business use and is not directed to children. This policy may be updated when the product, data practices, or legal requirements change. Material updates should be communicated to workspace administrators.</p>
+      <div class="callout"><p>This policy describes current Konnector functionality and is subject to change as the service and applicable legal requirements develop. It is not a legal certification or a guarantee of Meta approval.</p></div>
+    </article>
+  </main>
+  <footer class="footer"><div class="footer-links"><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a><a href="/data-deletion">Data Deletion</a><a href="https://bakayise.com">Bakayise</a><a href="https://konnector.bakayise.com">Konnector website</a></div><span>Bakayise · Konnector</span></footer>
+</body>
+</html>

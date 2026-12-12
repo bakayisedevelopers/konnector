@@ -17,7 +17,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
-import { db } from '../../lib/firebase.ts';
+import { auth, db } from '../../lib/firebase.ts';
 import {
   logWorkspaceAudit,
   makeSafeId,
@@ -37,7 +37,7 @@ function formatCountdown(expiresAt?: string): { active: boolean; label: string }
 }
 
 export function UnifiedInboxView() {
-  const { activeWorkspace, activeRole, user, bundle, apiFetch, refreshBundle } = useApp();
+  const { activeWorkspace, activeRole, user, bundle, apiFetch, refreshBundle, isSuperAdmin } = useApp();
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'pending' | 'resolved'>('all');
@@ -47,6 +47,7 @@ export function UnifiedInboxView() {
   const [textInput, setTextInput] = useState('');
   const [mediaUrl, setMediaUrl] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [templateParams, setTemplateParams] = useState<string[]>([]);
   const [noteInput, setNoteInput] = useState('');
   const [tagInput, setTagInput] = useState('');
   const [newContactName, setNewContactName] = useState('');
@@ -80,6 +81,28 @@ export function UnifiedInboxView() {
     ? bundle.contacts.find((c) => c.id === selectedConv.contactId)
     : undefined;
   const windowState = formatCountdown(selectedConv?.customerServiceWindowExpiresAt);
+  const selectedTemplate = bundle.templates.find((item) => item.id === selectedTemplateId);
+  const selectedTemplateParamCount = selectedTemplate
+    ? (String(selectedTemplate.bodyText || '').match(/\{\{\d+\}\}/g) || []).length
+    : 0;
+
+  const downloadMetaMedia = async (message: Message) => {
+    if (!auth.currentUser || !message.mediaId) return;
+    try {
+      const token = await auth.currentUser.getIdToken();
+      const response = await fetch(`/api/workspaces/${encodeURIComponent(activeWorkspace.id)}/messages/${encodeURIComponent(message.id)}/media`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error('Could not securely download message media.');
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = message.mediaFileName || `whatsapp-${message.type}`;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Media download failed.'); }
+  };
 
   const filteredConversations = bundle.conversations.filter((c) => {
     const matchesStatus = statusFilter === 'all' || c.status === statusFilter;
@@ -108,7 +131,7 @@ export function UnifiedInboxView() {
       name: newContactName.trim(),
       phone: newContactPhone.trim(),
       channel: 'whatsapp',
-      optInStatus: 'opted_in',
+      optInStatus: 'pending',
       tags: [],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -144,12 +167,23 @@ export function UnifiedInboxView() {
     try {
       const tpl = bundle.templates.find((t) => t.id === selectedTemplateId);
       const msgType: MessageType = composerType;
+      const customerInitiatedReply = msgType === 'text' && windowState.active && Boolean(selectedConv.lastInboundAt) && contact?.optInStatus !== 'opted_out';
+      if (!contact || (contact.optInStatus !== 'opted_in' && !customerInitiatedReply)) {
+        throw new Error('Record the recipient’s WhatsApp permission in Contacts before sending, unless replying to a customer-initiated conversation within its 24-hour window.');
+      }
       if (msgType === 'template' && !tpl) {
         throw new Error('Select an approved message template.');
+      }
+      if (msgType === 'template' && tpl?.status !== 'APPROVED') {
+        throw new Error('Only a Meta-approved template can be sent.');
+      }
+      if (msgType === 'template' && tpl?.source !== 'meta') {
+        throw new Error('Only templates synchronized from Meta can be sent. Local drafts must be submitted and approved first.');
       }
 
       const res = await apiFetch<{
         success: boolean;
+        messageId: string;
         providerMessageId: string;
         isSimulated: boolean;
       }>('/api/messages/send', {
@@ -163,33 +197,13 @@ export function UnifiedInboxView() {
           text: msgType === 'template' ? tpl?.bodyText : textInput.trim(),
           templateName: tpl?.name,
           templateLanguage: tpl?.language,
+          templateParams: msgType === 'template' ? templateParams : undefined,
           mediaUrl: msgType === 'image' ? mediaUrl.trim() : undefined,
           customerServiceWindowExpiresAt: selectedConv.customerServiceWindowExpiresAt,
-          contactOptInStatus: contact?.optInStatus || 'opted_in',
         }),
       });
 
-      const msgId = makeSafeId('msg');
-      await setDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id, 'messages', msgId), {
-        id: msgId,
-        workspaceId: activeWorkspace.id,
-        conversationId: selectedConv.id,
-        direction: 'outbound',
-        type: msgType,
-        text: msgType === 'template' ? `[Template: ${tpl?.name}] ${tpl?.bodyText}` : textInput.trim(),
-        ...(tpl ? { templateName: tpl.name } : {}),
-        ...(mediaUrl ? { mediaUrl: mediaUrl.trim() } : {}),
-        status: 'sent',
-        providerMessageId: res.providerMessageId,
-        isSimulated: res.isSimulated,
-        senderUid: user.uid,
-        createdAt: serverTimestamp(),
-      });
-
-      await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id), {
-        lastMessagePreview: (msgType === 'template' ? (tpl?.bodyText || '') : textInput.trim()).slice(0, 120),
-        updatedAt: serverTimestamp(),
-      });
+      if (!res.messageId || !res.providerMessageId) throw new Error('The server did not confirm the WhatsApp message reference.');
 
       const date = new Date().toISOString().slice(0, 10);
       const usageId = `${activeWorkspace.id}_${date}_wa`;
@@ -203,10 +217,10 @@ export function UnifiedInboxView() {
           category: msgType === 'template' ? 'UTILITY' : 'SERVICE',
           incomingMessages: 0,
           outgoingMessages: messages.filter((m) => m.direction === 'outbound').length + 1,
-          deliveredMessages: messages.filter((m) => m.direction === 'outbound').length + 1,
+          deliveredMessages: messages.filter((m) => m.direction === 'outbound' && ['delivered', 'read'].includes(m.status)).length,
           failedMessages: 0,
           apiRequests: 1,
-          webhookDeliveries: 1,
+          webhookDeliveries: 0,
           estimatedCostUsd: res.isSimulated ? 0 : 0.0076,
           estimatedCostZar: res.isSimulated ? 0 : 0.138,
           isSimulated: res.isSimulated,
@@ -217,6 +231,8 @@ export function UnifiedInboxView() {
 
       setTextInput('');
       setMediaUrl('');
+      setTemplateParams([]);
+      await refreshBundle();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Message send failed.');
     } finally {
@@ -229,6 +245,7 @@ export function UnifiedInboxView() {
     setError(null);
     try {
       const res = await apiFetch<{
+        messageId: string;
         providerMessageId: string;
         customerServiceWindowExpiresAt: string;
       }>('/api/messages/simulate-inbound', {
@@ -242,26 +259,7 @@ export function UnifiedInboxView() {
         }),
       });
 
-      const msgId = makeSafeId('msg');
-      await setDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id, 'messages', msgId), {
-        id: msgId,
-        workspaceId: activeWorkspace.id,
-        conversationId: selectedConv.id,
-        direction: 'inbound',
-        type: 'text',
-        text: 'Hello! Checking on my booking status.',
-        status: 'delivered',
-        providerMessageId: res.providerMessageId,
-        isSimulated: true,
-        createdAt: serverTimestamp(),
-      });
-
-      await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id), {
-        customerServiceWindowExpiresAt: res.customerServiceWindowExpiresAt,
-        lastMessagePreview: 'Hello! Checking on my booking status.',
-        unreadCount: (selectedConv.unreadCount || 0) + 1,
-        updatedAt: serverTimestamp(),
-      });
+      if (!res.messageId || !res.providerMessageId) throw new Error('The simulation did not return its stored message reference.');
       await refreshBundle();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Inbound simulation failed.');
@@ -469,7 +467,7 @@ export function UnifiedInboxView() {
                   </div>
                 </div>
 
-                {canSend && (
+                {canSend && isSuperAdmin && activeWorkspace.isReviewWorkspace && (
                   <button
                     type="button"
                     onClick={handleSimulateInbound}
@@ -484,7 +482,7 @@ export function UnifiedInboxView() {
               <div className="flex-1 p-5 overflow-y-auto space-y-3 bg-stone-50/50 dark:bg-zinc-950/40 max-h-[420px]">
                 {messages.length === 0 ? (
                   <div className="text-center text-xs text-slate-500 py-10">
-                    No messages yet. Simulate an inbound message to open the 24h customer service window, or send an approved template.
+                    No messages yet. Incoming customer messages open a 24-hour reply window. You can also send an approved Meta template.
                   </div>
                 ) : (
                   messages.map((m) => (
@@ -501,6 +499,11 @@ export function UnifiedInboxView() {
                       >
                         {m.mediaUrl && (
                           <div className="text-xs underline mb-1 break-all">{m.mediaUrl}</div>
+                        )}
+                        {m.mediaId && !m.isSimulated && (
+                          <button type="button" onClick={() => void downloadMetaMedia(m)} className="text-xs underline mb-1 block">
+                            Download {m.type} attachment
+                          </button>
                         )}
                         <p className="whitespace-pre-wrap">{m.text}</p>
                       </div>
@@ -551,19 +554,34 @@ export function UnifiedInboxView() {
                 )}
 
                 {composerType === 'template' ? (
-                  <select
-                    required
-                    value={selectedTemplateId}
-                    onChange={(e) => setSelectedTemplateId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  >
-                    <option value="">Select approved template...</option>
-                    {bundle.templates.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.category} · {t.status})
-                      </option>
-                    ))}
-                  </select>
+                  <>
+                    <select
+                      required
+                      value={selectedTemplateId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const nextTemplate = bundle.templates.find((item) => item.id === nextId);
+                        setSelectedTemplateId(nextId);
+                        setTemplateParams(Array.from({ length: nextTemplate ? (String(nextTemplate.bodyText || '').match(/\{\{\d+\}\}/g) || []).length : 0 }, () => ''));
+                      }}
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    >
+                      <option value="">Select approved Meta template...</option>
+                      {bundle.templates.filter((t) => t.source === 'meta' && t.status === 'APPROVED' && t.providerApprovalStatus === 'APPROVED').map((t) => (
+                        <option key={t.id} value={t.id}>{t.name} ({t.category} · {t.language})</option>
+                      ))}
+                    </select>
+                    {selectedTemplate && selectedTemplateParamCount > 0 && (
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {Array.from({ length: selectedTemplateParamCount }, (_, index) => (
+                          <label key={`${selectedTemplate.id}-parameter-${index}`} className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                            Template parameter {index + 1}
+                            <input required value={templateParams[index] || ''} onChange={(event) => setTemplateParams((current) => current.map((value, itemIndex) => itemIndex === index ? event.target.value : value))} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950" />
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <>
                     {composerType === 'image' && (
@@ -601,7 +619,7 @@ export function UnifiedInboxView() {
                 {composerType === 'template' && (
                   <button
                     type="submit"
-                    disabled={sending || !canSend || !selectedTemplateId}
+                    disabled={sending || !canSend || !selectedTemplateId || templateParams.some((item) => !item.trim())}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 disabled:opacity-50"
                   >
                     <Send className="w-3.5 h-3.5" />
@@ -633,7 +651,7 @@ export function UnifiedInboxView() {
                 </select>
                 <div className="text-xs text-slate-500 flex items-center gap-1.5 pt-1">
                   <UserCheck className="w-3.5 h-3.5" />
-                  Opt-in: <span className="font-medium">{contact?.optInStatus || 'opted_in'}</span>
+                  Opt-in: <span className="font-medium">{contact?.optInStatus || 'pending'}</span>
                 </div>
               </div>
 

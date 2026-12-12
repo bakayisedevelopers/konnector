@@ -31,6 +31,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function workspaceAllowsClientAccess(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        (!('deletionStatus' in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data) ||
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.deletionStatus == 'active');
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -38,13 +44,27 @@ service cloud.firestore {
     function isAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email == 'developer.obie@gmail.com' ||
+        request.auth.token.email == 'bakayise.developers@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
     function isWorkspaceMember(workspaceId) {
       return isSignedIn() &&
+        workspaceAllowsClientAccess(workspaceId) &&
         exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+
+    function isWorkspaceOwnerAfter(workspaceId) {
+      return isVerifiedUser() &&
+        existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid &&
+        (!('deletionStatus' in getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data) ||
+         getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.deletionStatus == 'active') &&
+        existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) &&
+        getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.uid == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.workspaceId == workspaceId &&
+        getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role == 'Owner';
     }
 
     function memberRole(workspaceId) {
@@ -110,7 +130,7 @@ service cloud.firestore {
 
     function isValidWorkspace(data) {
       return data.keys().hasAll(['id', 'name', 'slug', 'ownerId', 'currency', 'environmentMode', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'industry', 'country', 'currency', 'environmentMode', 'status', 'isReviewWorkspace', 'dataRetentionDays', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'industry', 'country', 'currency', 'environmentMode', 'status', 'isReviewWorkspace', 'dataRetentionDays', 'apiRateLimitPlan', 'deletionStatus', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isBoundedString(data.name, 2, 100) &&
         isBoundedString(data.slug, 2, 80) &&
@@ -123,6 +143,8 @@ service cloud.firestore {
         (data.status in ['active', 'pending_approval', 'suspended']) &&
         (!('isReviewWorkspace' in data) || data.isReviewWorkspace is bool) &&
         (!('dataRetentionDays' in data) || (data.dataRetentionDays is number && data.dataRetentionDays >= 7 && data.dataRetentionDays <= 3650)) &&
+        (!('apiRateLimitPlan' in data) || data.apiRateLimitPlan in ['free', 'starter', 'growth', 'enterprise']) &&
+        (!('deletionStatus' in data) || data.deletionStatus in ['active', 'deletion_requested']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -163,13 +185,21 @@ service cloud.firestore {
 
     function isValidContact(data, workspaceId) {
       return data.keys().hasAll(['id', 'workspaceId', 'name', 'phone', 'channel', 'optInStatus', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceId', 'name', 'phone', 'channel', 'optInStatus', 'tags', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceId', 'name', 'phone', 'channel', 'optInStatus', 'consentStatus', 'consentAt', 'consentSource', 'consentPurpose', 'consentEvidenceReference', 'consentRecordedByUid', 'consentWithdrawnAt', 'consentWithdrawalReason', 'tags', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.workspaceId == workspaceId &&
         isBoundedString(data.name, 1, 120) &&
         isBoundedString(data.phone, 4, 32) &&
         (data.channel in ['whatsapp']) &&
         (data.optInStatus in ['opted_in', 'opted_out', 'pending']) &&
+        (!('consentStatus' in data) || data.consentStatus in ['opted_in', 'opted_out', 'pending']) &&
+        (!('consentAt' in data) || data.consentAt is timestamp) &&
+        isOptionalBoundedString(data, 'consentSource', 80) &&
+        isOptionalBoundedString(data, 'consentPurpose', 160) &&
+        isOptionalBoundedString(data, 'consentEvidenceReference', 500) &&
+        isOptionalBoundedString(data, 'consentRecordedByUid', 128) &&
+        (!('consentWithdrawnAt' in data) || data.consentWithdrawnAt is timestamp) &&
+        isOptionalBoundedString(data, 'consentWithdrawalReason', 500) &&
         isSafeStringArray(data, 'tags', 10) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -197,7 +227,7 @@ service cloud.firestore {
 
     function isValidMessage(data, workspaceId, conversationId) {
       return data.keys().hasAll(['id', 'workspaceId', 'conversationId', 'direction', 'type', 'status', 'isSimulated', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'workspaceId', 'conversationId', 'direction', 'type', 'text', 'templateName', 'mediaUrl', 'status', 'providerMessageId', 'isSimulated', 'senderUid', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'workspaceId', 'conversationId', 'direction', 'type', 'text', 'templateName', 'mediaUrl', 'mediaId', 'mediaMimeType', 'mediaFileName', 'mediaStoragePath', 'status', 'providerMessageId', 'isSimulated', 'senderUid', 'createdAt']) &&
         isValidId(data.id) &&
         data.workspaceId == workspaceId &&
         data.conversationId == conversationId &&
@@ -206,6 +236,10 @@ service cloud.firestore {
         isOptionalBoundedString(data, 'text', 4096) &&
         isOptionalBoundedString(data, 'templateName', 128) &&
         isOptionalBoundedString(data, 'mediaUrl', 1000) &&
+        isOptionalBoundedString(data, 'mediaId', 128) &&
+        isOptionalBoundedString(data, 'mediaMimeType', 128) &&
+        isOptionalBoundedString(data, 'mediaFileName', 128) &&
+        isOptionalBoundedString(data, 'mediaStoragePath', 512) &&
         (data.status in ['queued', 'sent', 'delivered', 'read', 'failed']) &&
         isOptionalBoundedString(data, 'providerMessageId', 200) &&
         data.isSimulated is bool &&
@@ -227,7 +261,7 @@ service cloud.firestore {
 
     function isValidTemplate(data, workspaceId) {
       return data.keys().hasAll(['id', 'workspaceId', 'name', 'category', 'language', 'bodyText', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceId', 'name', 'category', 'language', 'bodyText', 'headerText', 'footerText', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceId', 'name', 'category', 'language', 'bodyText', 'headerText', 'footerText', 'status', 'createdBy', 'createdAt', 'updatedAt', 'source', 'wabaId', 'providerTemplateId', 'providerApprovalStatus', 'rejectionReason', 'components']) &&
         isValidId(data.id) &&
         data.workspaceId == workspaceId &&
         isBoundedString(data.name, 2, 128) &&
@@ -237,6 +271,12 @@ service cloud.firestore {
         isBoundedString(data.bodyText, 1, 1024) &&
         isOptionalBoundedString(data, 'headerText', 120) &&
         isOptionalBoundedString(data, 'footerText', 120) &&
+        (!('source' in data) || data.source in ['local', 'meta']) &&
+        isOptionalBoundedString(data, 'wabaId', 128) &&
+        isOptionalBoundedString(data, 'providerTemplateId', 128) &&
+        isOptionalBoundedString(data, 'providerApprovalStatus', 32) &&
+        isOptionalBoundedString(data, 'rejectionReason', 500) &&
+        (!('components' in data) || (data.components is list && data.components.size() <= 10)) &&
         (data.status in ['APPROVED', 'PENDING', 'REJECTED', 'DRAFT']) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
@@ -501,6 +541,8 @@ service cloud.firestore {
         incoming().id == workspaceId &&
         incoming().ownerId == request.auth.uid &&
         incoming().status == 'active' &&
+        (!('apiRateLimitPlan' in incoming()) || incoming().apiRateLimitPlan == 'free') &&
+        (!('deletionStatus' in incoming()) || incoming().deletionStatus == 'active') &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerifiedUser() && isValidId(workspaceId) && isValidWorkspace(incoming()) && (
@@ -582,6 +624,8 @@ service cloud.firestore {
         allow create: if isVerifiedUser() && isValidId(workspaceId) && isValidId(contactId) &&
           isValidContact(incoming(), workspaceId) &&
           incoming().id == contactId &&
+          incoming().optInStatus == 'pending' &&
+          !('consentStatus' in incoming()) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           (isWorkspaceAgent(workspaceId) || isAdmin());
@@ -597,6 +641,18 @@ service cloud.firestore {
             )
           );
         allow delete: if isValidId(workspaceId) && isValidId(contactId) && (isWorkspaceAdmin(workspaceId) || isAdmin());
+      }
+
+      match /contacts/{contactId}/consent_history/{eventId} {
+        allow get, list: if isValidId(workspaceId) && isValidId(contactId) && isWorkspaceMember(workspaceId);
+        // Consent changes are recorded only by the authenticated backend endpoint.
+        allow create, update, delete: if false;
+      }
+
+      match /media/{mediaId} {
+        allow get, list: if isValidId(workspaceId) && isValidId(mediaId) && isWorkspaceMember(workspaceId);
+        // Only the authenticated Functions media pipeline can create, replace, or remove media metadata.
+        allow create, update, delete: if false;
       }
 
       match /conversations/{conversationId} {
@@ -665,6 +721,9 @@ service cloud.firestore {
           isValidTemplate(incoming(), workspaceId) &&
           incoming().id == templateId &&
           incoming().createdBy == request.auth.uid &&
+          (!('source' in incoming()) || incoming().source == 'local') &&
+          !('providerTemplateId' in incoming()) &&
+          !('providerApprovalStatus' in incoming()) &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           (isWorkspaceDeveloper(workspaceId) || isAdmin());
@@ -773,7 +832,7 @@ service cloud.firestore {
           incoming().id == logId &&
           incoming().actorUid == request.auth.uid &&
           incoming().createdAt == request.time &&
-          (isWorkspaceMember(workspaceId) || isAdmin());
+          (isWorkspaceMember(workspaceId) || isWorkspaceOwnerAfter(workspaceId) || isAdmin());
         allow update, delete: if false;
       }
 
@@ -836,7 +895,7 @@ service cloud.firestore {
           incoming().billingEnabled == false &&
           incoming().plan == 'mvp_preview' &&
           incoming().updatedAt == request.time &&
-          (isWorkspaceAdmin(workspaceId) || isAdmin());
+          (isWorkspaceAdmin(workspaceId) || isWorkspaceOwnerAfter(workspaceId) || isAdmin());
         allow update: if isAdmin() && isValidId(workspaceId) && isValidId(accountId) &&
           isValidBillingAccount(incoming(), workspaceId) &&
           incoming().updatedAt == request.time;

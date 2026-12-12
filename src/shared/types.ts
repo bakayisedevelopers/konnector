@@ -63,6 +63,8 @@ export interface Workspace {
   status: 'active' | 'pending_approval' | 'suspended';
   isReviewWorkspace?: boolean;
   dataRetentionDays?: number;
+  apiRateLimitPlan?: 'free' | 'starter' | 'growth' | 'enterprise';
+  deletionStatus?: 'active' | 'deletion_requested';
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -104,6 +106,14 @@ export interface Contact {
   phone: string;
   channel: 'whatsapp';
   optInStatus: 'opted_in' | 'opted_out' | 'pending';
+  consentStatus?: 'opted_in' | 'opted_out' | 'pending';
+  consentAt?: unknown;
+  consentSource?: string;
+  consentPurpose?: string;
+  consentEvidenceReference?: string;
+  consentRecordedByUid?: string;
+  consentWithdrawnAt?: unknown;
+  consentWithdrawalReason?: string;
   tags?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -121,6 +131,7 @@ export interface Conversation {
   assignedToUid?: string;
   unreadCount: number;
   lastMessagePreview?: string;
+  lastInboundAt?: unknown;
   customerServiceWindowExpiresAt?: string;
   tags?: string[];
   createdAt?: unknown;
@@ -136,6 +147,10 @@ export interface Message {
   text?: string;
   templateName?: string;
   mediaUrl?: string;
+  mediaId?: string;
+  mediaMimeType?: string;
+  mediaFileName?: string;
+  mediaStoragePath?: string;
   status: MessageStatus;
   providerMessageId?: string;
   isSimulated: boolean;
@@ -163,6 +178,12 @@ export interface MessageTemplate {
   headerText?: string;
   footerText?: string;
   status: TemplateStatus;
+  source?: 'local' | 'meta';
+  wabaId?: string;
+  providerTemplateId?: string | null;
+  providerApprovalStatus?: string;
+  rejectionReason?: string | null;
+  components?: unknown[];
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;

@@ -5,6 +5,7 @@ import { useApp } from '../../contexts/AppContext.tsx';
 import { db } from '../../lib/firebase.ts';
 import { DEFAULT_PRICING_MATRIX } from '../../shared/constants.ts';
 import type { PlatformConfig, ProviderPricing, Workspace } from '../../shared/types.ts';
+import { MetaTestDiagnostics } from './MetaTestDiagnostics.tsx';
 
 interface AdminServerOverview {
   platformConfig: PlatformConfig;
@@ -75,11 +76,6 @@ export function SuperAdminView() {
       method: 'POST',
       body: JSON.stringify(flags),
     });
-    await setDoc(doc(db, 'platform_config', 'global'), {
-      id: 'global',
-      ...flags,
-      updatedAt: serverTimestamp(),
-    });
     setStatusMsg('Platform feature flags and Graph API version updated.');
     await loadAdminState();
   };
@@ -130,6 +126,8 @@ export function SuperAdminView() {
         </div>
       )}
 
+      <MetaTestDiagnostics />
+
       {/* Platform Feature Flags */}
       <form
         onSubmit={handleSaveFlags}
@@ -141,12 +139,8 @@ export function SuperAdminView() {
         </div>
         <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
           <label className="flex items-center gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
-            <input
-              type="checkbox"
-              checked={flags.embeddedSignupEnabled}
-              onChange={(e) => setFlags({ ...flags, embeddedSignupEnabled: e.target.checked })}
-            />
-            <span>Meta Embedded Signup</span>
+            <input type="checkbox" checked={false} disabled />
+            <span>Meta Embedded Signup (disabled pending approval)</span>
           </label>
           <label className="flex items-center gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
             <input

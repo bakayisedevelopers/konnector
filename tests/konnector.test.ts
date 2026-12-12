@@ -172,6 +172,16 @@ describe('Konnector Security, RBAC, REST API, and Adapter Tests', () => {
       workspaceId: 'ws_b',
       phoneNumberId: '999',
     };
+    vault.contacts['ws_a:cnt_27821234567'] = {
+      id: 'cnt_27821234567', workspaceId: 'ws_a', name: 'Test recipient', phone: '+27821234567',
+      optInStatus: 'opted_in', updatedAt: new Date().toISOString(),
+    };
+    vault.conversations['conv_a'] = {
+      id: 'conv_a', workspaceId: 'ws_a', integrationId: 'int_wa_a', contactId: 'cnt_27821234567',
+      contactName: 'Test recipient', contactPhone: '+27821234567', status: 'open',
+      customerServiceWindowExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
 
     // 1. Cross-workspace integration access MUST fail with 404
     const crossTenant = await requestApp(app, 'GET', '/v1/integrations/int_wa_b', {
@@ -290,6 +300,10 @@ describe('Konnector Security, RBAC, REST API, and Adapter Tests', () => {
       customerServiceWindowExpiresAt: expired,
       updatedAt: new Date().toISOString(),
     };
+    vault.contacts['ws_w:cnt_27829998888'] = {
+      id: 'cnt_1', workspaceId: 'ws_w', name: 'Client', phone: '+27829998888',
+      optInStatus: 'opted_in', updatedAt: new Date().toISOString(),
+    };
 
     const blocked = await requestApp(app, 'POST', '/v1/messages', {
       headers: { Authorization: `Bearer ${key.fullKey}` },
@@ -320,6 +334,8 @@ describe('Konnector Security, RBAC, REST API, and Adapter Tests', () => {
     const app = createKonnectorApp();
     const vault = getVault();
     const appSecret = 'meta_test_secret_abc';
+    process.env.META_APP_SECRET = appSecret;
+    process.env.META_WEBHOOK_VERIFY_TOKEN = 'local-meta-test-token';
     vault.integrations['int_meta'] = {
       integrationId: 'int_meta',
       workspaceId: 'ws_meta',
@@ -352,6 +368,7 @@ describe('Konnector Security, RBAC, REST API, and Adapter Tests', () => {
       object: 'whatsapp_business_account',
       entry: [
         {
+          id: 'waba_1',
           changes: [
             {
               value: {

@@ -1,0 +1,11 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Konnector media is read and written through authenticated Functions routes.
+    // Admin SDK access bypasses these client rules; all direct client access is denied.
+    match /{object=**} {
+      allow read, write: if false;
+    }
+  }
+}

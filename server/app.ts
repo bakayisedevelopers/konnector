@@ -138,7 +138,7 @@ export function createKonnectorApp() {
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
-    const expectedToken = process.env.META_WEBHOOK_VERIFY_TOKEN || 'konnector_meta_verify_token';
+    const expectedToken = process.env.META_WEBHOOK_VERIFY_TOKEN || '';
 
     if (mode === 'subscribe' && token === expectedToken && typeof challenge === 'string') {
       return res.status(200).send(challenge);
@@ -148,25 +148,32 @@ export function createKonnectorApp() {
 
   app.post(['/api/webhooks/meta', '/v1/webhooks/meta'], async (req: RequestWithMeta, res: Response) => {
     const signature = req.headers['x-hub-signature-256'] as string | undefined;
-    const events = whatsappAdapter.parseWebhookPayload(req.body);
-
-    if (events.length === 0) {
-      return res.status(200).json({ received: true, processed: 0 });
-    }
-
-    const vault = getVault();
-    const phoneNumberId = events[0].phoneNumberId;
-    const integration = Object.values(vault.integrations).find(
-      (i) => i.phoneNumberId === phoneNumberId && i.status !== 'disconnected'
-    );
-
-    const appSecret = integration?.encryptedAppSecret
-      ? decryptSecret(integration.encryptedAppSecret)
-      : process.env.META_APP_SECRET || '';
-
-    if (!appSecret || !verifyMetaWebhookSignature(req.rawBody || JSON.stringify(req.body), signature, appSecret)) {
+    // Authenticate the exact raw body before inspecting webhook data.
+    const appSecret = process.env.META_APP_SECRET || '';
+    if (!appSecret || !verifyMetaWebhookSignature(req.rawBody || Buffer.alloc(0), signature, appSecret)) {
       return sendJsonError(res, 401, 'INVALID_SIGNATURE', 'Webhook signature verification failed.');
     }
+
+    const events = whatsappAdapter.parseWebhookPayload(req.body);
+    if (events.length === 0) {
+      // Dashboard generated sample payloads without a customer phone ID are acknowledged
+      // but intentionally remain unassigned to any workspace.
+      return res.status(200).json({ received: true, processed: 0, testOnly: true });
+    }
+    const vault = getVault();
+    const entry = (req.body as { entry?: Array<{ id?: string }> })?.entry?.[0];
+    const wabaId = typeof entry?.id === 'string' ? entry.id : '';
+    const phoneNumberId = events[0].phoneNumberId;
+    const matchingIntegrations = Object.values(vault.integrations).filter(
+      (item) => item.provider === 'whatsapp' && item.wabaId === wabaId && item.phoneNumberId === phoneNumberId && item.status !== 'disconnected'
+    );
+    if (matchingIntegrations.length !== 1) {
+      if (matchingIntegrations.length === 0) {
+        return res.status(200).json({ received: true, processed: 0, testOnly: true });
+      }
+      return sendJsonError(res, 409, 'AMBIGUOUS_INTEGRATION', 'Webhook matches multiple integrations.');
+    }
+    const integration = matchingIntegrations[0];
 
     if (!integration) {
       return res.status(200).json({ received: true, processed: 0, reason: 'No active integration for phoneNumberId' });
@@ -222,7 +229,7 @@ export function createKonnectorApp() {
           ? ('opted_out' as const)
           : optInTriggered
             ? ('opted_in' as const)
-            : existingContact?.optInStatus || ('opted_in' as const),
+            : existingContact?.optInStatus || ('pending' as const),
         updatedAt: new Date().toISOString(),
       };
       vault.contacts[`${integration.workspaceId}:${contactId}`] = contact;
@@ -285,15 +292,12 @@ export function createKonnectorApp() {
     return res.status(200).json({ received: true, processed });
   });
 
-  // Meta Data Deletion Callback (App Review readiness)
-  app.post('/api/webhooks/data-deletion', (req, res) => {
-    const confirmationCode = `del_${crypto.randomBytes(6).toString('hex')}`;
-    const baseUrl = process.env.APP_URL || 'https://konnector.example';
-    res.json({
-      url: `${baseUrl}/privacy?deletion_code=${confirmationCode}`,
-      confirmation_code: confirmationCode,
-      receivedAt: new Date().toISOString(),
-      hasSignedRequest: Boolean(req.body?.signed_request),
+  // Deliberately disabled: the former prototype returned a fabricated confirmation
+  // without validating Meta's signed_request or creating a deletion request.
+  app.post('/api/webhooks/data-deletion', (_req, res) => {
+    return res.status(501).json({
+      error: 'META_DATA_DELETION_CALLBACK_DISABLED',
+      message: 'The signed-request and status callback contract must be verified before configuration.',
     });
   });
 
@@ -635,7 +639,6 @@ export function createKonnectorApp() {
     templateLanguage: z.string().max(16).optional(),
     mediaUrl: z.string().max(1000).optional(),
     customerServiceWindowExpiresAt: z.string().optional(),
-    contactOptInStatus: z.enum(['opted_in', 'opted_out', 'pending']).optional(),
   });
 
   app.post('/api/messages/send', requireFirebaseUser, async (req: RequestWithMeta, res: Response) => {
@@ -651,8 +654,11 @@ export function createKonnectorApp() {
       return sendJsonError(res, 403, 'FORBIDDEN', 'Agent role or higher is required to send messages.');
     }
 
-    if (payload.contactOptInStatus === 'opted_out') {
-      return sendJsonError(res, 422, 'CONTACT_OPTED_OUT', 'Recipient has opted out of WhatsApp messages.');
+    const vault = getVault();
+    const contactKey = `${payload.workspaceId}:cnt_${payload.to.replace(/[^a-zA-Z0-9]/g, '')}`;
+    const contact = vault.contacts[contactKey];
+    if (contact?.optInStatus !== 'opted_in') {
+      return sendJsonError(res, 422, 'CONSENT_REQUIRED', 'Recorded recipient opt-in is required before messaging.');
     }
 
     if (payload.type !== 'template' && !isWithin24HourWindow(payload.customerServiceWindowExpiresAt)) {
@@ -664,7 +670,6 @@ export function createKonnectorApp() {
       );
     }
 
-    const vault = getVault();
     const integration = vault.integrations[payload.integrationId];
     if (!integration || integration.workspaceId !== payload.workspaceId) {
       return sendJsonError(res, 404, 'INTEGRATION_NOT_FOUND', 'Connected WhatsApp integration credentials not found.');
@@ -1207,14 +1212,14 @@ export function createKonnectorApp() {
     // Check contact opt-out and 24h customer service window when a conversation exists
     const contactKey = `${wsId}:cnt_${payload.to.replace(/[^a-zA-Z0-9]/g, '')}`;
     const contact = vault.contacts[contactKey];
-    if (contact?.optInStatus === 'opted_out') {
-      return sendJsonError(res, 422, 'CONTACT_OPTED_OUT', 'Recipient opted out of messages.');
+    if (contact?.optInStatus !== 'opted_in') {
+      return sendJsonError(res, 422, 'CONSENT_REQUIRED', 'A contact with recorded opt-in is required before messaging.');
     }
 
     const existingConv = Object.values(vault.conversations).find(
       (c) => c.workspaceId === wsId && c.contactPhone === payload.to && c.integrationId === integration.integrationId
     );
-    if (payload.type !== 'template' && existingConv && !isWithin24HourWindow(existingConv.customerServiceWindowExpiresAt)) {
+    if (payload.type !== 'template' && (!existingConv || !isWithin24HourWindow(existingConv.customerServiceWindowExpiresAt))) {
       return sendJsonError(
         res,
         422,

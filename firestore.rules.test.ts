@@ -15,6 +15,7 @@ describe('Firestore Security Rules Structural & Eight-Pillar Verification', () =
   it('enforces email_verified == true on verified writes and admin checks', () => {
     expect(rules).toContain('request.auth.token.email_verified == true');
     expect(rules).toContain('isVerifiedUser()');
+    expect(rules).toContain("request.auth.token.email == 'bakayise.developers@gmail.com'");
   });
 
   it('enforces path variable hardening (isValidId) and strict key allowlists (hasOnly)', () => {
@@ -33,5 +34,12 @@ describe('Firestore Security Rules Structural & Eight-Pillar Verification', () =
     expect(rules).toContain('resource.data.uid == request.auth.uid');
     expect(rules).toContain('resource.data.ownerId == request.auth.uid');
     expect(rules).toContain('request.time');
+  });
+
+  it('blocks client workspace access after a server deletion request is recorded', () => {
+    expect(rules).toContain('function workspaceAllowsClientAccess(workspaceId)');
+    expect(rules).toContain("data.deletionStatus == 'active'");
+    expect(rules).toContain('workspaceAllowsClientAccess(workspaceId) &&');
+    expect(rules).toContain("data.deletionStatus in ['active', 'deletion_requested']");
   });
 });

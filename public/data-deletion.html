@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en-ZA">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Data Deletion | Konnector by Bakayise</title>
+  <meta name="description" content="How to request deletion of Konnector account, workspace and connected Meta data.">
+  <link rel="stylesheet" href="/legal.css"><link rel="icon" type="image/png" href="/konnector-meta-app-icon-1024.png">
+</head>
+<body>
+  <header class="top"><div class="top-inner">
+    <a class="brand" href="/" aria-label="Konnector home"><svg viewBox="0 0 28 28" role="img" aria-label=""><defs><linearGradient id="g" x1="0" y1="0" x2="28" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#a3e635"/><stop offset="1" stop-color="#facc15"/></linearGradient></defs><rect width="28" height="28" rx="7" fill="url(#g)"/><path d="M9 8.5 15 14 9 19.5M15 14h4.5" stroke="#0f172a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9" cy="8.5" r="2" fill="#0f172a"/><circle cx="9" cy="19.5" r="2" fill="#0f172a"/><circle cx="19.5" cy="14" r="2.2" fill="#0f172a"/></svg>Konnector</a>
+    <nav class="nav" aria-label="Legal pages"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a aria-current="page" href="/data-deletion">Data deletion</a><a href="https://bakayise.com">Bakayise</a></nav>
+  </div></header>
+  <main>
+    <section class="hero"><p class="eyebrow">Your information</p><h1>Data Deletion</h1><p class="meta">For Konnector accounts, business workspaces, and connected Meta accounts · <a href="https://konnector.bakayise.com">konnector.bakayise.com</a></p></section>
+    <article class="card">
+      <h2>Service operator and contact</h2>
+      <p>Konnector is provided by Jabu Msiza, operating an unregistered business trading as Bakayise. The business is not registered as a company. Its business address is 17 Iris Street, Witbank 1034, South Africa. Send privacy and deletion requests to <a href="mailto:legal.konnector@bakayise.com">legal.konnector@bakayise.com</a>; contact <a href="mailto:support.konnector@bakayise.com">support.konnector@bakayise.com</a> for assistance.</p>
+
+      <h2>Delete a business workspace</h2>
+      <ol>
+        <li>Sign in to Konnector and open the workspace’s Settings → Data Portability &amp; Lifecycle → Delete Workspace.</li>
+        <li>Reauthenticate and enter the exact workspace name to confirm. Only the verified workspace owner can submit this request.</li>
+        <li>Konnector records the request and queues server-side processing. When accepted, workspace client access and API messaging are blocked while deletion is in progress.</li>
+        <li>Use the request ID shown in Settings to check queued, processing, retry, or completed status. The signed-in requester can also check status through the authenticated deletion status feature.</li>
+      </ol>
+      <p>The deletion task recursively removes the workspace’s Firestore records, including integrations and stored credentials, conversations and messages, contacts, API keys, webhook configuration, and related workspace records. It also attempts to remove objects under that workspace’s Firebase Storage prefix when Storage is configured. The operation is retryable, but partial failures can delay completion.</p>
+
+      <h2>Delete an individual Konnector account</h2>
+      <p>While signed in, open Settings → Delete User Account, reauthenticate, and confirm the request. An account that owns a workspace cannot be deleted until it transfers ownership or completes deletion of that workspace. Account deletion removes the user’s membership and account records and then removes the Firebase Authentication account. If this process fails partway through, the application reports that the request needs retry or support.</p>
+
+      <h2>If you cannot sign in</h2>
+      <p>If you cannot sign in, email <a href="mailto:legal.konnector@bakayise.com?subject=Konnector%20data%20deletion%20request">legal.konnector@bakayise.com</a> with the subject “Konnector data deletion request.” Include the account email used for Konnector, the workspace name if relevant, and whether you are requesting account or workspace deletion. Do not send passwords, access tokens, or message contents. The operator may request reasonable information to verify your identity and authority before acting. For workspace data, contact the business or workspace administrator that controls it as well. You can contact <a href="mailto:support.konnector@bakayise.com">support.konnector@bakayise.com</a> for assistance with the request process.</p>
+
+      <h2>Meta and connected-service data</h2>
+      <p>Deleting a Konnector workspace does not itself remove data held by Meta/WhatsApp, copies delivered to customer webhook destinations, or copies held by other providers. It does not revoke Konnector’s authorization inside Meta Business Settings. To disconnect Meta access, the business administrator must also remove Konnector from the relevant Meta business or app settings. Meta may retain information under its own terms and retention policies.</p>
+      <p>Konnector’s Meta data-deletion callback is not active. Its required signed-request and confirmation/status response contract has not been verified, so Meta should not be directed to an unimplemented callback.</p>
+
+      <h2>Retention and exceptions</h2>
+      <p>Workspace retention preferences range from 7 to 3,650 days, with a 365-day default. The scheduled retention process is in dry-run mode: it can identify records for review and report aggregate counts, but it does not delete expired records. Do not treat a workspace preference as automatic deletion. Minimal deletion request status, security or operational records, legal holds, and records required by law may be retained for their applicable purpose and period. Data outside Konnector’s systems and backups follow the relevant provider’s practices.</p>
+
+      <h2>Questions and privacy rights</h2>
+      <p>For workspace information, start with the business that invited you. For privacy requests, contact <a href="mailto:legal.konnector@bakayise.com">legal.konnector@bakayise.com</a>. For assistance, contact <a href="mailto:support.konnector@bakayise.com">support.konnector@bakayise.com</a>. For POPIA rights or a complaint, you may contact the <a href="https://inforegulator.org.za/complaints/">Information Regulator of South Africa</a>. See the <a href="/privacy">Privacy Policy</a> for more about information handling.</p>
+      <div class="callout"><p>This page explains the implemented account and workspace workflows. The Meta data-deletion callback is not active, and automatic retention deletion is not active. This page is not a legal certification or a guarantee of Meta approval.</p></div>
+    </article>
+  </main>
+  <footer class="footer"><div class="footer-links"><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a><a href="/data-deletion">Data Deletion</a><a href="https://bakayise.com">Bakayise</a><a href="https://konnector.bakayise.com">Konnector website</a></div><span>Bakayise · Konnector</span></footer>
+</body>
+</html>

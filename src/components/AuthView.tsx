@@ -13,11 +13,12 @@ import { BrandMark } from './BrandMark.tsx';
 
 interface AuthViewProps {
   initialMode?: 'signin' | 'signup';
+  allowSignup?: boolean;
   onBack: () => void;
   onOpenLegal: (type: 'privacy' | 'terms') => void;
 }
 
-export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthViewProps) {
+export function AuthView({ initialMode = 'signin', allowSignup = true, onBack, onOpenLegal }: AuthViewProps) {
   const [mode, setMode] = useState<'signin' | 'signup' | 'reset'>(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -253,7 +254,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
           </button>
         </form>
 
-        <div className="text-center text-xs text-slate-600 dark:text-slate-400">
+        {allowSignup && <div className="text-center text-xs text-slate-600 dark:text-slate-400">
           {mode === 'signin' ? (
             <>
               New to Konnector?{' '}
@@ -277,7 +278,7 @@ export function AuthView({ initialMode = 'signin', onBack, onOpenLegal }: AuthVi
               </button>
             </>
           )}
-        </div>
+        </div>}
       </div>
 
       <div className="max-w-6xl w-full mx-auto text-center text-xs text-slate-500">

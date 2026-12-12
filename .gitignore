@@ -3,6 +3,12 @@ dist
 build
 .konnector-data
 .env
+functions/.env
+functions/.env.*
+!functions/.env.example
+functions/secrets.private.json
+functions/secrets.private.*
 functions/lib
 functions/node_modules
 firebase-debug.log
+.firebase

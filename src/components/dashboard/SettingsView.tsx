@@ -1,9 +1,9 @@
-import React, { useState } from 'react';
-import { deleteUser } from 'firebase/auth';
+import React, { useEffect, useState } from 'react';
+import { reauthenticateWithPopup, signOut } from 'firebase/auth';
 import { Download, Save, Trash2 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
-import { auth } from '../../lib/firebase.ts';
-import { deleteWorkspaceRecord, logWorkspaceAudit, updateWorkspaceDetails } from '../../lib/firestoreService.ts';
+import { auth, googleProvider } from '../../lib/firebase.ts';
+import { logWorkspaceAudit, updateWorkspaceDetails } from '../../lib/firestoreService.ts';
 import { canManageWorkspaceSettings } from '../../shared/constants.ts';
 import type { CurrencyCode, EnvironmentMode } from '../../shared/types.ts';
 
@@ -15,6 +15,27 @@ export function SettingsView() {
   const [retentionDays, setRetentionDays] = useState(activeWorkspace?.dataRetentionDays || 365);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [deletionRequestId, setDeletionRequestId] = useState<string | null>(null);
+  const [deletionStatus, setDeletionStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!deletionRequestId) return;
+    let finished = false;
+    const checkStatus = async () => {
+      if (finished || !auth.currentUser) return;
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const response = await fetch(`/api/deletion/requests/${deletionRequestId}`, { headers: { Authorization: `Bearer ${token}` } });
+        if (!response.ok) return;
+        const result = await response.json();
+        setDeletionStatus(result.status);
+        if (['completed', 'retry_required', 'queue_failed'].includes(result.status)) finished = true;
+      } catch { /* Status polling is best-effort; the signed-in user can retry by reloading Settings. */ }
+    };
+    void checkStatus();
+    const timer = window.setInterval(() => void checkStatus(), 5000);
+    return () => window.clearInterval(timer);
+  }, [deletionRequestId]);
 
   if (!activeWorkspace) return null;
   const canEdit = canManageWorkspaceSettings(activeRole);
@@ -59,16 +80,40 @@ export function SettingsView() {
 
   const handleDeleteWorkspace = async () => {
     if (activeRole !== 'Owner') return;
-    await deleteWorkspaceRecord(activeWorkspace.id);
-    await refreshWorkspaces();
+    const confirmation = window.prompt(`This permanently deletes workspace data. Type the exact workspace name to continue: ${activeWorkspace.name}`);
+    if (confirmation !== activeWorkspace.name || !auth.currentUser) return;
+    try {
+      await reauthenticateWithPopup(auth.currentUser, googleProvider);
+      const token = await auth.currentUser.getIdToken(true);
+      const response = await fetch(`/api/deletion/workspaces/${encodeURIComponent(activeWorkspace.id)}`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmation }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.error?.message || 'Could not start workspace deletion.');
+      setDeletionRequestId(result.requestId);
+      setDeletionStatus(result.status);
+      setSavedMsg(`Workspace deletion request ${result.requestId} has been queued.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to request workspace deletion.');
+    }
   };
 
   const handleDeleteAccount = async () => {
     if (!auth.currentUser) return;
     try {
-      await deleteUser(auth.currentUser);
+      if (window.prompt('This removes your Konnector sign-in and memberships. Type DELETE MY ACCOUNT to continue.') !== 'DELETE MY ACCOUNT') return;
+      await reauthenticateWithPopup(auth.currentUser, googleProvider);
+      const token = await auth.currentUser.getIdToken(true);
+      const response = await fetch('/api/deletion/account', {
+        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmation: 'DELETE MY ACCOUNT' }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.error?.message || 'Could not delete account.');
+      await signOut(auth);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Recent sign-in required to delete your account.');
+      setError(err instanceof Error ? err.message : 'Unable to delete account.');
     }
   };
 
@@ -161,7 +206,7 @@ export function SettingsView() {
       <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4">
         <h2 className="text-sm font-semibold">Data Portability &amp; Lifecycle (POPIA)</h2>
         <p className="text-xs text-slate-600 dark:text-slate-400">
-          Signed-in user: {user?.email}. Export workspace records (excluding encrypted server credentials) or delete your workspace/account.
+          Signed-in user: {user?.email}. Workspace deletion is queued for secure server-side erasure. Account deletion requires that you no longer own a workspace.
         </p>
         <div className="flex flex-wrap gap-3">
           <button
@@ -188,6 +233,11 @@ export function SettingsView() {
             <Trash2 className="w-3.5 h-3.5" /> Delete User Account
           </button>
         </div>
+        {deletionRequestId && (
+          <p className="text-xs text-slate-600 dark:text-slate-400" role="status">
+            Workspace deletion request: <code className="font-mono">{deletionRequestId}</code> · Status: {deletionStatus || 'checking'}
+          </p>
+        )}
       </div>
     </div>
   );

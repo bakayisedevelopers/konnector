@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { Plus, Search } from 'lucide-react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { db } from '../../lib/firebase.ts';
+import { auth } from '../../lib/firebase.ts';
 import { makeSafeId } from '../../lib/firestoreService.ts';
 import { canSendMessages } from '../../shared/constants.ts';
 import type { Contact } from '../../shared/types.ts';
@@ -31,7 +32,7 @@ export function ContactsView() {
       name: name.trim(),
       phone: phone.trim(),
       channel: 'whatsapp',
-      optInStatus: 'opted_in',
+      optInStatus: 'pending',
       tags: [],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -44,10 +45,27 @@ export function ContactsView() {
 
   const toggleOptIn = async (contact: Contact) => {
     const next = contact.optInStatus === 'opted_in' ? 'opted_out' : 'opted_in';
-    await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'contacts', contact.id), {
-      optInStatus: next,
-      updatedAt: serverTimestamp(),
+    if (!auth.currentUser) return;
+    const source = window.prompt('Where was consent given? (for example: website form, written request, or in person)', contact.consentSource || '');
+    if (!source?.trim()) return;
+    const purpose = window.prompt('What messaging purpose and scope did the person agree to?', contact.consentPurpose || 'WhatsApp customer updates');
+    if (!purpose?.trim()) return;
+    const evidenceReference = next === 'opted_in'
+      ? window.prompt('Enter a real evidence reference or secure record location. Do not invent evidence.', '')
+      : undefined;
+    const withdrawalReason = next === 'opted_out' ? window.prompt('Reason for withdrawal (or how the opt-out was received):', 'Customer requested opt-out') : undefined;
+    if (next === 'opted_in' && !evidenceReference?.trim()) return;
+    if (next === 'opted_out' && !withdrawalReason?.trim()) return;
+    const token = await auth.currentUser.getIdToken();
+    const response = await fetch(`/api/workspaces/${encodeURIComponent(activeWorkspace.id)}/contacts/${encodeURIComponent(contact.id)}/consent`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: next, source, purpose, evidenceReference, withdrawalReason }),
     });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data?.error?.message || 'Unable to save consent history.');
+    }
     await refreshBundle();
   };
 
@@ -57,7 +75,7 @@ export function ContactsView() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">Contacts</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Workspace-isolated contacts with WhatsApp opt-in and opt-out consent tracking.
+            Workspace-isolated contacts with consent source, scope, evidence reference, operator and withdrawal history.
           </p>
         </div>
         {canEdit && (
@@ -154,10 +172,10 @@ export function ContactsView() {
                       {canEdit && (
                         <button
                           type="button"
-                          onClick={() => toggleOptIn(c)}
+                          onClick={() => void toggleOptIn(c).catch((err) => window.alert(err instanceof Error ? err.message : 'Consent update failed.'))}
                           className="text-emerald-700 dark:text-lime-400 hover:underline"
                         >
-                          Toggle Opt-in
+                          {c.optInStatus === 'opted_in' ? 'Record withdrawal' : 'Record opt-in'}
                         </button>
                       )}
                     </td>

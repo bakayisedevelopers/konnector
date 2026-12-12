@@ -161,7 +161,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0] || null;
   const activeRole = activeWorkspace ? rolesByWorkspace[activeWorkspace.id] || null : null;
   const isSuperAdmin = Boolean(
-    user?.emailVerified && user.email?.toLowerCase() === 'developer.obie@gmail.com'
+    user?.emailVerified && ['developer.obie@gmail.com', 'bakayise.developers@gmail.com'].includes(user.email?.trim().toLowerCase() || '')
   );
 
   const refreshBundle = useCallback(async () => {

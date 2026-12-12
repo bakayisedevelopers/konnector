@@ -3,32 +3,78 @@
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
-  "functions": [
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "hosting": [
     {
-      "source": "functions",
-      "codebase": "default",
-      "ignore": ["node_modules", ".git", "firebase-debug.log", "firebase-debug.*.log"]
+      "site": "bakayise-konnector",
+      "public": "dist",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "**/node_modules/**"
+      ],
+      "rewrites": [
+        { "source": "/api/oauth/meta/callback", "function": "api" },
+        { "source": "/api/meta/**", "function": "api" },
+        { "source": "/api/deletion/**", "function": "api" },
+        { "source": "/api/webhooks/meta", "function": "metaWebhook" },
+        { "source": "/api/**", "function": "api" },
+        { "source": "/v1/**", "function": "api" },
+        { "source": "**", "destination": "/index.html" }
+      ],
+      "cleanUrls": true,
+      "trailingSlash": false
+    },
+    {
+      "site": "bakayise-konnector-admin",
+      "public": "dist",
+      "ignore": [
+        "firebase.json",
+        "**/.*",
+        "**/node_modules/**"
+      ],
+      "rewrites": [
+        { "source": "/api/oauth/meta/callback", "function": "api" },
+        { "source": "/api/meta/**", "function": "api" },
+        { "source": "/api/deletion/**", "function": "api" },
+        { "source": "/api/webhooks/meta", "function": "metaWebhook" },
+        { "source": "/api/**", "function": "api" },
+        { "source": "/v1/**", "function": "api" },
+        { "source": "**", "destination": "/index.html" }
+      ],
+      "cleanUrls": true,
+      "trailingSlash": false
     }
   ],
-  "hosting": {
-    "public": "dist",
-    "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
-    "rewrites": [
-      {
-        "source": "/v1/**",
-        "function": "api"
-      },
-      {
-        "source": "**",
-        "destination": "/index.html"
-      }
+  "functions": {
+    "source": "functions",
+    "codebase": "default",
+    "ignore": [
+      "node_modules",
+      ".git",
+      "firebase-debug.log",
+      "firebase-debug.*.log",
+      "secrets.private.json",
+      "secrets.private.*"
     ]
   },
   "emulators": {
-    "auth": { "port": 9099 },
-    "functions": { "port": 5001 },
-    "firestore": { "port": 8080 },
-    "hosting": { "port": 5000 },
-    "ui": { "enabled": true }
+    "auth": {
+      "port": 9099
+    },
+    "functions": {
+      "port": 5001
+    },
+    "firestore": {
+      "port": 8189
+    },
+    "hosting": {
+      "port": 5000
+    },
+    "ui": {
+      "enabled": true
+    }
   }
 }

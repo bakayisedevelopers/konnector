@@ -1,7 +1,7 @@
 {
   "name": "konnector-functions",
   "version": "1.0.0",
-  "description": "Konnector 2nd-generation Firebase Cloud Functions for REST API, Meta Webhook Gateway, Secret Manager, and Cloud Tasks.",
+  "description": "Konnector 2nd-generation Firebase Cloud Functions for REST API, Meta webhooks, Secret Manager, and Cloud Tasks.",
   "main": "lib/index.js",
   "type": "module",
   "engines": {
@@ -13,10 +13,10 @@
     "deploy": "firebase deploy --only functions"
   },
   "dependencies": {
+    "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase-admin": "^13.0.0",
     "firebase-functions": "^6.1.0",
-    "@google-cloud/secret-manager": "^5.6.0",
     "@google-cloud/tasks": "^5.3.0"
   },
   "devDependencies": {
