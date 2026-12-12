@@ -91,28 +91,31 @@ export function MetaTestDiagnostics() {
   };
 
   const value = (label: string, item: React.ReactNode) => (
-    <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-      <div className="text-[11px] uppercase tracking-wide text-slate-500">{label}</div>
-      <div className="mt-1 break-words text-xs font-medium text-slate-800 dark:text-slate-100">{item || '—'}</div>
+    <div className="min-h-[78px] rounded-xl border border-slate-200/80 bg-white p-3.5 dark:border-white/10 dark:bg-[#0d1511]">
+      <div className="text-[10px] font-bold uppercase tracking-[0.13em] text-slate-500 dark:text-slate-400">{label}</div>
+      <div className="mt-2 break-words text-xs font-semibold leading-5 text-slate-800 dark:text-slate-100">{item || <span className="font-normal text-slate-400">Not reported</span>}</div>
     </div>
   );
 
   return (
-    <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-lime-600" /> Internal WhatsApp test diagnostics</h2>
-          <p className="mt-1 text-xs text-slate-500">Administrator-only test assets. Customer onboarding stays disabled; credentials are never shown here.</p>
+    <section className="space-y-5 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm shadow-slate-900/[0.035] dark:border-white/10 dark:bg-[#111a15] sm:p-7">
+      <div className="flex flex-col gap-4 border-b border-slate-100 pb-5 dark:border-white/10 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3.5">
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-lime-100 text-emerald-900 dark:bg-lime-300/10 dark:text-lime-300"><Activity className="h-5 w-5" /></span>
+          <div>
+            <div className="flex flex-wrap items-center gap-2"><h2 className="text-sm font-semibold tracking-tight text-slate-950 dark:text-white">Internal WhatsApp diagnostics</h2><span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-1 text-[9px] font-bold uppercase tracking-[0.13em] text-amber-800 dark:border-amber-300/15 dark:bg-amber-300/10 dark:text-amber-200">Test assets only</span></div>
+            <p className="mt-1 max-w-2xl text-xs leading-5 text-slate-500 dark:text-slate-400">Inspect the server-side connection and test setup. Customer onboarding remains disabled, and credentials stay on the server.</p>
+          </div>
         </div>
-        <button type="button" onClick={() => void load()} disabled={busy} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-xs dark:border-slate-700">
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh
+        <button type="button" onClick={() => void load()} disabled={busy} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5">
+          <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} /> Refresh diagnostics
         </button>
       </div>
 
-      {error && <div className="rounded-lg bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/30 dark:text-red-300">{error}</div>}
-      {notice && <div className="rounded-lg bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300">{notice}</div>}
+      {error && <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs leading-5 text-rose-800 dark:border-rose-400/20 dark:bg-rose-400/10 dark:text-rose-200"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />{error}</div>}
+      {notice && <div role="status" className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs leading-5 text-emerald-900 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />{notice}</div>}
 
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
         {value('Meta connection', data?.connectionStatus || (data?.configured ? 'configured' : 'not configured'))}
         {value('Credential', data?.credentialConfigured ? 'Configured · server-side Secret Manager' : 'Not configured')}
         {value('Meta App ID', data?.appIdConfigured ? 'Configured' : 'Missing')}
@@ -127,12 +130,12 @@ export function MetaTestDiagnostics() {
         {value('Last outgoing message', data?.lastSuccessfulOutgoingMessageAt ? `${data.lastOutgoingMessageStatus || 'sent'} · ${new Date(data.lastSuccessfulOutgoingMessageAt).toLocaleString()}` : null)}
         {value('Template sync', data?.templateSyncAt ? `${data.templateSyncStatus} · ${data.templateCount || 0} · ${new Date(data.templateSyncAt).toLocaleString()}` : data?.templateSyncStatus)}
       </div>
-      <p className="text-xs text-slate-500">This status checks whether the app is subscribed to the WABA. Meta Developer Dashboard webhook field subscriptions are configured separately: subscribe to <span className="font-mono">messages</span> for messages and delivery statuses, <span className="font-mono">message_template_status_update</span> for template updates, and <span className="font-mono">account_update</span> for hosted onboarding events.</p>
-      {Boolean(data?.authorizedRecipients?.length) && <p className="text-xs text-slate-500">Authorized test recipients (masked): {data?.authorizedRecipients?.join(', ')}</p>}
+      <div className="rounded-xl border border-sky-200/80 bg-sky-50/70 px-4 py-3 text-xs leading-5 text-sky-900 dark:border-sky-300/10 dark:bg-sky-300/[0.06] dark:text-sky-200"><p className="font-semibold">Webhook field subscriptions are separate</p><p className="mt-1 text-sky-800/90 dark:text-sky-200/80">This panel checks the app’s WABA subscription. In Meta Developer Dashboard, subscribe to <span className="rounded bg-white/70 px-1 font-mono dark:bg-black/20">messages</span> for messages and statuses, <span className="rounded bg-white/70 px-1 font-mono dark:bg-black/20">message_template_status_update</span> for template updates, and <span className="rounded bg-white/70 px-1 font-mono dark:bg-black/20">account_update</span> for hosted onboarding events.</p></div>
+      {Boolean(data?.authorizedRecipients?.length) && <p className="rounded-xl bg-slate-50 px-4 py-3 text-xs text-slate-600 dark:bg-white/[0.03] dark:text-slate-400">Authorized test recipients (masked): <span className="font-mono font-semibold">{data?.authorizedRecipients?.join(', ')}</span></p>}
 
-      <details className="rounded-lg border border-slate-200 p-4 dark:border-slate-800">
-        <summary className="cursor-pointer text-xs font-semibold">Configure internal Meta test asset</summary>
-        <p className="mt-2 text-xs text-slate-500">Existing WABA and phone IDs, saved sender details, and the authorized recipient list are prefilled when available. Missing recipient numbers remain editable. No token or app secret field is accepted; the server verifies the WABA and phone association with its Secret Manager credential before saving.</p>
+      <details className="group rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-white/[0.025] sm:p-5">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-4 text-xs font-semibold text-slate-900 dark:text-slate-100"><span className="flex items-center gap-2.5"><span className="grid h-8 w-8 place-items-center rounded-lg bg-white text-slate-700 shadow-sm dark:bg-white/5 dark:text-slate-200"><Wifi className="h-4 w-4" /></span>Configure internal Meta test asset</span><span className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[10px] font-bold text-slate-600 group-open:hidden dark:border-white/10 dark:bg-[#111a15] dark:text-slate-300">Show setup</span><span className="hidden rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[10px] font-bold text-slate-600 group-open:inline-flex dark:border-white/10 dark:bg-[#111a15] dark:text-slate-300">Hide setup</span></summary>
+        <p className="mt-3 max-w-3xl text-xs leading-5 text-slate-500 dark:text-slate-400">Existing WABA and phone IDs, sender details, and recipients are prefilled when available. The server validates asset ownership using its Secret Manager credential. This form does not accept an access token or app secret.</p>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           {([
             ['wabaId', 'WhatsApp Business Account ID'],
@@ -140,28 +143,28 @@ export function MetaTestDiagnostics() {
             ['testPhoneNumber', 'Test sender number (E.164)'],
           ] as const).map(([key, label]) => (
             <label key={key} className="text-xs font-medium">{label}
-              <input value={form[key]} onChange={(event) => setForm({ ...form, [key]: event.target.value })} className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2 font-mono text-xs dark:border-slate-700" />
+              <input value={form[key]} onChange={(event) => setForm({ ...form, [key]: event.target.value })} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-xs outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 dark:border-white/10 dark:bg-[#0b110e]" />
             </label>
           ))}
           <label className="text-xs font-medium sm:col-span-2">Approved test recipients (one E.164 number per line)
-            <textarea rows={3} value={form.recipients} onChange={(event) => setForm({ ...form, recipients: event.target.value })} className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2 font-mono text-xs dark:border-slate-700" placeholder="+27820000000" />
+            <textarea rows={3} value={form.recipients} onChange={(event) => setForm({ ...form, recipients: event.target.value })} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-xs outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 dark:border-white/10 dark:bg-[#0b110e]" placeholder="+27820000000" />
           </label>
         </div>
-        <button type="button" disabled={busy} onClick={() => void runAction('configure')} className="mt-3 rounded-lg bg-lime-400 px-4 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50">{busy ? 'Working…' : 'Save test asset configuration'}</button>
+        <button type="button" disabled={busy} onClick={() => void runAction('configure')} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-slate-700 disabled:cursor-wait disabled:opacity-50 dark:bg-lime-300 dark:text-slate-950 dark:hover:bg-lime-200">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}{busy ? 'Saving configuration…' : 'Save test asset configuration'}</button>
       </details>
 
-      <div className="flex flex-wrap gap-2">
-        <button type="button" disabled={busy || !data?.configured || !data.credentialConfigured} onClick={() => void runAction('connection')} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-xs disabled:opacity-50 dark:border-slate-700"><Wifi className="h-3.5 w-3.5" /> Test Meta connection and webhook subscription</button>
-        <button type="button" disabled={busy || !data?.configured || data.connectionStatus !== 'verified'} onClick={() => void runAction('templates')} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-xs disabled:opacity-50 dark:border-slate-700"><RefreshCw className="h-3.5 w-3.5" /> Sync Meta templates</button>
+      <div className="flex flex-col gap-2 border-t border-slate-100 pt-4 dark:border-white/10 sm:flex-row">
+        <button type="button" disabled={busy || !data?.configured || !data.credentialConfigured} onClick={() => void runAction('connection')} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-lime-300 dark:text-slate-950 dark:hover:bg-lime-200"><Wifi className="h-3.5 w-3.5" /> Test Meta connection</button>
+        <button type="button" disabled={busy || !data?.configured || data.connectionStatus !== 'verified'} onClick={() => void runAction('templates')} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 px-4 py-2.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5"><RefreshCw className="h-3.5 w-3.5" /> Sync Meta templates</button>
       </div>
 
       {data?.recentMetaErrors?.length ? (
         <div className="space-y-2">
-          <h3 className="flex items-center gap-2 text-xs font-semibold"><ShieldCheck className="h-3.5 w-3.5" /> Recent sanitized Meta errors</h3>
-          {data.recentMetaErrors.map((item, index) => <div key={`${item.operation}-${item.occurredAt}-${index}`} className="rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-950"><span className="font-medium">{item.operation}</span> · HTTP {item.httpStatus ?? '—'} · code {item.metaCode || '—'} · {item.message}</div>)}
+          <h3 className="flex items-center gap-2 text-xs font-semibold"><ShieldCheck className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" /> Recent sanitized Meta errors</h3>
+          {data.recentMetaErrors.map((item, index) => <div key={`${item.operation}-${item.occurredAt}-${index}`} className="rounded-xl border border-amber-200/70 bg-amber-50/70 p-3.5 text-xs leading-5 text-amber-950 dark:border-amber-300/10 dark:bg-amber-300/[0.05] dark:text-amber-100"><span className="font-semibold">{item.operation}</span><span className="mx-1.5 text-amber-700/50">·</span>HTTP {item.httpStatus ?? '—'}<span className="mx-1.5 text-amber-700/50">·</span>code {item.metaCode || '—'}<p className="mt-1 text-amber-900/80 dark:text-amber-100/75">{item.message}</p></div>)}
         </div>
       ) : null}
-      <a className="inline-block text-xs text-emerald-700 underline dark:text-lime-400" href="https://konnector.bakayise.com" target="_blank" rel="noreferrer">Open the Konnector workspace to test messages</a>
+      <a className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-800 transition hover:text-emerald-950 dark:text-lime-300 dark:hover:text-lime-200" href="https://konnector.bakayise.com" target="_blank" rel="noreferrer">Open the Konnector workspace to test messages <span aria-hidden="true">↗</span></a>
     </section>
   );
 }

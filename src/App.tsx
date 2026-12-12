@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
+import { ArrowLeft, LogOut, ShieldAlert } from 'lucide-react';
 import { AuthView } from './components/AuthView.tsx';
+import { BrandMark } from './components/BrandMark.tsx';
 import { DashboardShell } from './components/dashboard/DashboardShell.tsx';
 import { DeveloperDocsView } from './components/dashboard/DeveloperDocsView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
@@ -40,13 +42,23 @@ function AppRouter() {
     }
     if (!isSuperAdmin) {
       return (
-        <div className="min-h-screen grid place-items-center bg-stone-50 p-6 dark:bg-zinc-950">
-          <div className="max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
-            <h1 className="text-lg font-semibold">Administrator access required</h1>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">This portal is restricted to Konnector platform administrators.</p>
-            <button type="button" onClick={() => void logout()} className="mt-4 rounded-lg bg-lime-400 px-4 py-2 text-sm font-semibold text-slate-950">Sign out</button>
-          </div>
-        </div>
+        <main className="relative grid min-h-screen place-items-center overflow-hidden bg-[#0a0f0c] p-6 text-white">
+          <div aria-hidden="true" className="pointer-events-none absolute -right-32 -top-40 h-[520px] w-[520px] rounded-full border border-lime-300/[0.08]" />
+          <div aria-hidden="true" className="pointer-events-none absolute -right-12 -top-20 h-[340px] w-[340px] rounded-full border border-lime-300/[0.08]" />
+          <div className="absolute left-6 top-6 sm:left-10 sm:top-9"><span className="inline-flex items-center gap-2.5"><BrandMark showWordmark={false} /><span className="font-display text-lg font-bold tracking-tight text-white">Konnector</span></span></div>
+          <section className="relative w-full max-w-lg rounded-[28px] border border-white/10 bg-[#111a15] p-7 text-center shadow-2xl shadow-black/30 sm:p-10">
+            <span className="mx-auto grid h-16 w-16 place-items-center rounded-2xl border border-amber-200/15 bg-amber-300/10 text-amber-200"><ShieldAlert className="h-7 w-7" /></span>
+            <p className="mt-6 text-[10px] font-bold uppercase tracking-[0.22em] text-lime-300">Konnector platform</p>
+            <h1 className="mt-2 font-display text-2xl font-bold tracking-tight sm:text-3xl">Administrator access required</h1>
+            <p className="mx-auto mt-3 max-w-sm text-sm leading-6 text-slate-400">This private portal is limited to verified Konnector platform administrators. Your account is signed in, but it does not have admin access.</p>
+            <div className="mt-7 flex flex-col justify-center gap-2.5 sm:flex-row">
+              <button type="button" onClick={() => void logout()} className="inline-flex items-center justify-center gap-2 rounded-xl bg-lime-300 px-4 py-3 text-sm font-bold text-slate-950 transition hover:bg-lime-200"><LogOut className="h-4 w-4" /> Sign out</button>
+              <a href="https://konnector.bakayise.com" className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 px-4 py-3 text-sm font-semibold text-slate-200 transition hover:bg-white/5"><ArrowLeft className="h-4 w-4" /> Go to Konnector</a>
+            </div>
+            <p className="mt-6 text-[11px] text-slate-500">Need access? Contact your Konnector platform administrator.</p>
+          </section>
+          <a href="https://bakayise.com" className="absolute bottom-6 text-[11px] font-medium text-slate-500 transition hover:text-slate-300">Bakayise · Konnector administration</a>
+        </main>
       );
     }
     return <SuperAdminView />;
