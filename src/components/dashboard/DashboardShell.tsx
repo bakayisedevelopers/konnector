@@ -83,7 +83,7 @@ const NAV_ITEMS: { id: NavTabId; label: string; icon: React.ComponentType<{ clas
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
-export function DashboardShell({ onBackToLanding, onLinkBakayise }: { onBackToLanding: () => void; onLinkBakayise: () => void }) {
+export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => void }) {
   const { user, isSuperAdmin, workspaces, activeWorkspace, activeRole, setActiveWorkspaceId, logout } = useApp();
   const { theme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<NavTabId>('overview');
@@ -274,7 +274,7 @@ export function DashboardShell({ onBackToLanding, onLinkBakayise }: { onBackToLa
           {activeTab === 'docs' && <DeveloperDocsView />}
           {activeTab === 'team' && <TeamMembersView />}
           {activeTab === 'billing' && <BillingView />}
-          {activeTab === 'settings' && <SettingsView onLinkBakayise={onLinkBakayise} />}
+          {activeTab === 'settings' && <SettingsView />}
           {activeTab === 'super-admin' && <SuperAdminView />}
         </main>
       </div>

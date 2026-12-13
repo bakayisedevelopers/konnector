@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { auth } from '../lib/firebase.ts';
+import { signOutBakayiseIdentity } from '../lib/bakayiseBroker.ts';
 import {
   createWorkspaceWithDefaults,
   ensureUserProfile,
@@ -232,7 +233,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    await signOut(auth);
+    await Promise.all([signOut(auth), signOutBakayiseIdentity()]);
   };
 
   return (

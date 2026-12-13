@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { signInWithCustomToken, signOut } from 'firebase/auth';
+import { signInWithCustomToken } from 'firebase/auth';
 import { ArrowLeft, CheckCircle2, LoaderCircle, ShieldCheck } from 'lucide-react';
 import { auth } from '../lib/firebase.ts';
 import {
@@ -20,21 +20,6 @@ import { BrandMark } from './BrandMark.tsx';
 interface BakayiseCallbackViewProps {
   onComplete: () => void;
   onBack: () => void;
-}
-
-function getCustomTokenUidHint(token: string): string | null {
-  // This is only an early mismatch guard for link flows, not token validation.
-  // Firebase still verifies the custom token signature in signInWithCustomToken.
-  try {
-    const payloadSegment = token.split('.')[1];
-    if (!payloadSegment) return null;
-    const base64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/');
-    const payload = JSON.parse(window.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='))) as Record<string, unknown>;
-    const uid = typeof payload.uid === 'string' ? payload.uid : payload.sub;
-    return typeof uid === 'string' && uid.length > 0 && uid.length <= 128 ? uid : null;
-  } catch {
-    return null;
-  }
 }
 
 export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackViewProps) {
@@ -76,17 +61,11 @@ export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackVie
       }
 
       try {
-        const customToken = await exchangeBakayiseProductSignInCode(code);
-        // The authorization code is only held in this callback's memory and has
-        // already been removed from the address bar before the callable is invoked.
-        if (flow.mode === 'link' && getCustomTokenUidHint(customToken) !== flow.expectedUid) {
-          throw new Error('Bakayise did not confirm the original Konnector user ID. No account or data was changed.');
-        }
-        const credential = await signInWithCustomToken(auth, customToken);
-        if (flow.mode === 'link' && credential.user.uid !== flow.expectedUid) {
-          await signOut(auth);
-          throw new Error('The linked Konnector account did not retain its original user ID. No Konnector data was moved.');
-        }
+        const existingProductIdToken = auth.currentUser ? await auth.currentUser.getIdToken(true) : '';
+        const customToken = await exchangeBakayiseProductSignInCode(code, existingProductIdToken);
+        // The authorization code was removed from the address bar before exchange.
+        // Existing product users keep their current UID; new users receive a local UID.
+        await signInWithCustomToken(auth, customToken);
 
         clearPendingBrokerFlow();
         setStatus('complete');
@@ -95,7 +74,7 @@ export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackVie
         clearPendingBrokerFlow();
         const safeError = caught instanceof Error && (caught.message.includes('original Konnector user ID') || caught.message.includes('original user ID'))
           ? caught.message
-          : safeBakayiseBrokerError(caught, flow.mode === 'link' ? 'link' : 'sign-in').message;
+          : safeBakayiseBrokerError(caught).message;
         setError(safeError);
         setStatus('error');
       }

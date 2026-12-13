@@ -14,7 +14,7 @@ import { AppProvider, useApp } from './contexts/AppContext.tsx';
 import { ThemeProvider } from './contexts/ThemeContext.tsx';
 import { BAKAYISE_CALLBACK_PATH, returnToProductHome } from './lib/bakayiseBroker.ts';
 
-type ViewMode = 'landing' | 'auth-signin' | 'auth-signup' | 'auth-link' | 'docs' | 'console';
+type ViewMode = 'landing' | 'auth-signin' | 'auth-signup' | 'docs' | 'console';
 
 function AppRouter() {
   const { authReady, user, workspaces, isSuperAdmin, logout } = useApp();
@@ -80,20 +80,7 @@ function AppRouter() {
     if (workspaces.length === 0) {
       return <OnboardingWizard />;
     }
-    return <DashboardShell onBackToLanding={() => setView('landing')} onLinkBakayise={() => setView('auth-link')} />;
-  }
-
-  if (view === 'auth-link') {
-    return (
-      <AuthView
-        initialMode="signin"
-        initialLinkMode
-        allowSignup={false}
-        onBack={() => setView(user ? 'console' : 'landing')}
-        onCancelLink={() => setView(user ? 'console' : 'auth-signin')}
-        onOpenLegal={setLegalDoc}
-      />
-    );
+    return <DashboardShell onBackToLanding={() => setView('landing')} />;
   }
 
   if (view === 'auth-signin' || view === 'auth-signup') {
@@ -102,7 +89,6 @@ function AppRouter() {
         <AuthView
           initialMode={view === 'auth-signup' ? 'signup' : 'signin'}
           onBack={() => setView('landing')}
-          onStartLink={() => setView('auth-link')}
           onOpenLegal={setLegalDoc}
         />
         <LegalModal docType={legalDoc} onClose={() => setLegalDoc(null)} />

@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { reauthenticateWithPopup, signOut } from 'firebase/auth';
-import { Download, Link2, Save, Trash2 } from 'lucide-react';
+import { Download, Save, Trash2 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { auth, googleProvider } from '../../lib/firebase.ts';
 import { logWorkspaceAudit, updateWorkspaceDetails } from '../../lib/firestoreService.ts';
 import { canManageWorkspaceSettings } from '../../shared/constants.ts';
 import type { CurrencyCode, EnvironmentMode } from '../../shared/types.ts';
 
-export function SettingsView({ onLinkBakayise }: { onLinkBakayise: () => void }) {
+export function SettingsView() {
   const { activeWorkspace, activeRole, user, bundle, refreshWorkspaces } = useApp();
   const [name, setName] = useState(activeWorkspace?.name || '');
   const [currency, setCurrency] = useState<CurrencyCode>(activeWorkspace?.currency || 'ZAR');
@@ -138,22 +138,6 @@ export function SettingsView({ onLinkBakayise }: { onLinkBakayise: () => void })
           {error}
         </div>
       )}
-
-      <section className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-sm font-semibold">Bakayise account</h2>
-          <p className="mt-1 max-w-xl text-xs leading-5 text-slate-600 dark:text-slate-400">
-            Link this signed-in Konnector account to Bakayise. You’ll reauthenticate this account first; its user ID, workspace memberships, and roles stay in Konnector.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={onLinkBakayise}
-          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-300 px-4 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
-        >
-          <Link2 className="h-3.5 w-3.5" /> Link account
-        </button>
-      </section>
 
       <form
         onSubmit={handleSave}
