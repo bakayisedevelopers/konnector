@@ -140,11 +140,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
+        const tokenResult = await nextUser.getIdTokenResult().catch(() => null);
+        const sharedDisplayName = typeof tokenResult?.claims.bakayiseDisplayName === 'string'
+          ? tokenResult.claims.bakayiseDisplayName
+          : '';
+        const sharedEmail = typeof tokenResult?.claims.bakayiseEmail === 'string'
+          ? tokenResult.claims.bakayiseEmail
+          : '';
         if (nextUser.emailVerified) {
           await ensureUserProfile({
             uid: nextUser.uid,
-            displayName: nextUser.displayName || nextUser.email || 'Konnector User',
-            email: nextUser.email || '',
+            displayName: nextUser.displayName || sharedDisplayName || nextUser.email || sharedEmail || 'Konnector User',
+            email: nextUser.email || sharedEmail || '',
           }).catch(() => {});
         }
         await refreshWorkspaces().catch(() => {});

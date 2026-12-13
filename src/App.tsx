@@ -9,10 +9,12 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { LegalModal } from './components/LegalModal.tsx';
 import { OnboardingWizard } from './components/OnboardingWizard.tsx';
 import { SuperAdminView } from './components/dashboard/SuperAdminView.tsx';
+import { BakayiseCallbackView } from './components/BakayiseCallbackView.tsx';
 import { AppProvider, useApp } from './contexts/AppContext.tsx';
 import { ThemeProvider } from './contexts/ThemeContext.tsx';
+import { BAKAYISE_CALLBACK_PATH, returnToProductHome } from './lib/bakayiseBroker.ts';
 
-type ViewMode = 'landing' | 'auth-signin' | 'auth-signup' | 'docs' | 'console';
+type ViewMode = 'landing' | 'auth-signin' | 'auth-signup' | 'auth-link' | 'docs' | 'console';
 
 function AppRouter() {
   const { authReady, user, workspaces, isSuperAdmin, logout } = useApp();
@@ -29,6 +31,15 @@ function AppRouter() {
 
   const hostname = typeof window === 'undefined' ? '' : window.location.hostname.toLowerCase();
   const isAdminPortal = hostname === 'admin.konnector.bakayise.com' || hostname === 'bakayise-konnector-admin.web.app';
+  const pathname = typeof window === 'undefined' ? '' : window.location.pathname.replace(/\/+$/, '') || '/';
+  if (pathname === BAKAYISE_CALLBACK_PATH) {
+    return (
+      <BakayiseCallbackView
+        onComplete={() => { returnToProductHome(); setView('console'); }}
+        onBack={() => { returnToProductHome(); setView('auth-signin'); }}
+      />
+    );
+  }
   if (isAdminPortal) {
     if (!user) {
       return (
@@ -69,7 +80,20 @@ function AppRouter() {
     if (workspaces.length === 0) {
       return <OnboardingWizard />;
     }
-    return <DashboardShell onBackToLanding={() => setView('landing')} />;
+    return <DashboardShell onBackToLanding={() => setView('landing')} onLinkBakayise={() => setView('auth-link')} />;
+  }
+
+  if (view === 'auth-link') {
+    return (
+      <AuthView
+        initialMode="signin"
+        initialLinkMode
+        allowSignup={false}
+        onBack={() => setView(user ? 'console' : 'landing')}
+        onCancelLink={() => setView(user ? 'console' : 'auth-signin')}
+        onOpenLegal={setLegalDoc}
+      />
+    );
   }
 
   if (view === 'auth-signin' || view === 'auth-signup') {
@@ -78,6 +102,7 @@ function AppRouter() {
         <AuthView
           initialMode={view === 'auth-signup' ? 'signup' : 'signin'}
           onBack={() => setView('landing')}
+          onStartLink={() => setView('auth-link')}
           onOpenLegal={setLegalDoc}
         />
         <LegalModal docType={legalDoc} onClose={() => setLegalDoc(null)} />

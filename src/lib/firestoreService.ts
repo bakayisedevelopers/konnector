@@ -149,6 +149,16 @@ export async function createWorkspaceWithDefaults(params: {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required.');
 
+  const tokenResult = await user.getIdTokenResult();
+  const bakayiseDisplayName = typeof tokenResult.claims.bakayiseDisplayName === 'string'
+    ? tokenResult.claims.bakayiseDisplayName
+    : '';
+  const bakayiseEmail = typeof tokenResult.claims.bakayiseEmail === 'string'
+    ? tokenResult.claims.bakayiseEmail
+    : '';
+  const ownerName = (user.displayName || bakayiseDisplayName || user.email || bakayiseEmail || 'Owner').slice(0, 120);
+  const ownerEmail = (user.email || bakayiseEmail).slice(0, 254);
+
   const workspaceId = makeSafeId('ws');
   const trimmedName = params.name.trim().slice(0, BLUEPRINT_LIMITS.WORKSPACE_NAME_MAX);
   const slug = `${slugify(trimmedName)}-${workspaceId.slice(-4)}`;
@@ -182,8 +192,8 @@ export async function createWorkspaceWithDefaults(params: {
   batch.set(memberRef, {
     uid: user.uid,
     workspaceId,
-    displayName: (user.displayName || user.email || 'Owner').slice(0, 120),
-    email: (user.email || '').slice(0, 254),
+    displayName: ownerName,
+    email: ownerEmail,
     role: 'Owner',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -203,7 +213,7 @@ export async function createWorkspaceWithDefaults(params: {
     id: auditRef.id,
     workspaceId,
     actorUid: user.uid,
-    actorName: (user.displayName || user.email || 'Owner').slice(0, 120),
+    actorName: ownerName,
     action: 'workspace.created',
     resourceType: 'workspace',
     resourceId: workspaceId,

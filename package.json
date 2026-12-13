@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "meta:webhook-token": "node scripts/generate-meta-webhook-token.mjs",
     "meta:secret-bundle": "node scripts/prepare-meta-secret-bundle.mjs bakayise-konnector",
+    "meta:review-record": "node scripts/record-meta-review-whatsapp.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
@@ -45,6 +46,7 @@
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
     "firebase-tools": "^15.39.0",
+    "playwright": "^1.66.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"

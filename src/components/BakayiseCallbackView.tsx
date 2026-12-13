@@ -1,0 +1,125 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { signInWithCustomToken, signOut } from 'firebase/auth';
+import { ArrowLeft, CheckCircle2, LoaderCircle, ShieldCheck } from 'lucide-react';
+import { auth } from '../lib/firebase.ts';
+import {
+  brokerCallbackErrorMessage,
+  brokerProductMatchesCallback,
+  brokerStateIsUsable,
+  clearPendingBrokerFlow,
+  exchangeBakayiseProductSignInCode,
+  getBrokerCallbackCode,
+  getBrokerCallbackError,
+  getBrokerCallbackState,
+  readPendingBrokerFlow,
+  removeBrokerCallbackParameters,
+  safeBakayiseBrokerError,
+} from '../lib/bakayiseBroker.ts';
+import { BrandMark } from './BrandMark.tsx';
+
+interface BakayiseCallbackViewProps {
+  onComplete: () => void;
+  onBack: () => void;
+}
+
+function getCustomTokenUidHint(token: string): string | null {
+  // This is only an early mismatch guard for link flows, not token validation.
+  // Firebase still verifies the custom token signature in signInWithCustomToken.
+  try {
+    const payloadSegment = token.split('.')[1];
+    if (!payloadSegment) return null;
+    const base64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(window.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='))) as Record<string, unknown>;
+    const uid = typeof payload.uid === 'string' ? payload.uid : payload.sub;
+    return typeof uid === 'string' && uid.length > 0 && uid.length <= 128 ? uid : null;
+  } catch {
+    return null;
+  }
+}
+
+export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackViewProps) {
+  const handled = useRef(false);
+  const [status, setStatus] = useState<'working' | 'error' | 'complete'>('working');
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (handled.current) return;
+    handled.current = true;
+
+    void (async () => {
+      const flow = readPendingBrokerFlow();
+      const returnedState = getBrokerCallbackState();
+      const code = getBrokerCallbackCode();
+      const brokerError = getBrokerCallbackError();
+
+      // Compare CSRF state before exchanging a code or responding to broker error details.
+      if (!flow || !returnedState || !/^[a-f0-9]{64}$/.test(returnedState) || returnedState !== flow.state || !brokerStateIsUsable(flow) || !brokerProductMatchesCallback()) {
+        removeBrokerCallbackParameters();
+        clearPendingBrokerFlow();
+        setError('This Bakayise sign-in response could not be matched to the Konnector browser session. Start again from Konnector.');
+        setStatus('error');
+        return;
+      }
+
+      removeBrokerCallbackParameters();
+      if (brokerError) {
+        clearPendingBrokerFlow();
+        setError(brokerCallbackErrorMessage());
+        setStatus('error');
+        return;
+      }
+      if (!code || code.length > 4096) {
+        clearPendingBrokerFlow();
+        setError('Bakayise did not return a sign-in code. Return to Konnector and try again.');
+        setStatus('error');
+        return;
+      }
+
+      try {
+        const customToken = await exchangeBakayiseProductSignInCode(code);
+        // The authorization code is only held in this callback's memory and has
+        // already been removed from the address bar before the callable is invoked.
+        if (flow.mode === 'link' && getCustomTokenUidHint(customToken) !== flow.expectedUid) {
+          throw new Error('Bakayise did not confirm the original Konnector user ID. No account or data was changed.');
+        }
+        const credential = await signInWithCustomToken(auth, customToken);
+        if (flow.mode === 'link' && credential.user.uid !== flow.expectedUid) {
+          await signOut(auth);
+          throw new Error('The linked Konnector account did not retain its original user ID. No Konnector data was moved.');
+        }
+
+        clearPendingBrokerFlow();
+        setStatus('complete');
+        onComplete();
+      } catch (caught) {
+        clearPendingBrokerFlow();
+        const safeError = caught instanceof Error && (caught.message.includes('original Konnector user ID') || caught.message.includes('original user ID'))
+          ? caught.message
+          : safeBakayiseBrokerError(caught, flow.mode === 'link' ? 'link' : 'sign-in').message;
+        setError(safeError);
+        setStatus('error');
+      }
+    })();
+  }, [onComplete]);
+
+  return (
+    <main className="min-h-screen bg-stone-50 dark:bg-zinc-950 flex flex-col justify-between p-6">
+      <header className="max-w-6xl w-full mx-auto flex items-center justify-between">
+        <a href="https://bakayise.com" className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">Bakayise</a>
+        <BrandMark />
+      </header>
+      <section className="w-full max-w-md mx-auto my-12 rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        {status === 'working' && <LoaderCircle className="mx-auto h-8 w-8 animate-spin text-lime-600" />}
+        {status === 'complete' && <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-600" />}
+        {status === 'error' && <ShieldCheck className="mx-auto h-9 w-9 text-amber-600" />}
+        <h1 className="mt-5 text-xl font-bold text-slate-900 dark:text-white">
+          {status === 'working' ? 'Finishing Bakayise sign-in' : status === 'complete' ? 'You’re signed in' : 'Could not complete sign-in'}
+        </h1>
+        {status === 'working' && <p className="mt-2 text-sm text-slate-500">Konnector is securely exchanging the one-use sign-in code.</p>}
+        {status === 'error' && <p role="alert" className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-300">{error}</p>}
+        {status === 'error' && <button type="button" onClick={onBack} className="mt-6 inline-flex items-center justify-center gap-2 rounded-lg bg-lime-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-lime-300"><ArrowLeft className="h-4 w-4" />Return to Konnector</button>}
+      </section>
+      <footer className="max-w-6xl w-full mx-auto text-center text-xs text-slate-500">Bakayise account · Konnector workspace permissions remain product-specific</footer>
+    </main>
+  );
+}

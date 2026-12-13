@@ -11,9 +11,9 @@ const firebaseConfig = {
   measurementId: 'G-Z442RGKK8N',
 };
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app);
-export const auth = getAuth(app);
+export const productApp = initializeApp(firebaseConfig);
+export const db = getFirestore(productApp);
+export const auth = getAuth(productApp);
 export const googleProvider = new GoogleAuthProvider();
 
 export enum OperationType {
