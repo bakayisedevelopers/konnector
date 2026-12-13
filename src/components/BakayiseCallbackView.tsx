@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { signInWithCustomToken } from 'firebase/auth';
+import { signInWithCustomToken, signOut, updateCurrentUser } from 'firebase/auth';
 import { ArrowLeft, CheckCircle2, LoaderCircle, ShieldCheck } from 'lucide-react';
 import { auth } from '../lib/firebase.ts';
 import {
@@ -20,6 +20,21 @@ import { BrandMark } from './BrandMark.tsx';
 interface BakayiseCallbackViewProps {
   onComplete: () => void;
   onBack: () => void;
+}
+
+function getCustomTokenUidHint(token: string): string | null {
+  // This is only an early mismatch guard. Firebase verifies the token in
+  // signInWithCustomToken before it can authenticate the user.
+  try {
+    const payloadSegment = token.split('.')[1];
+    if (!payloadSegment) return null;
+    const base64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(window.atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='))) as Record<string, unknown>;
+    const uid = typeof payload.uid === 'string' ? payload.uid : payload.sub;
+    return typeof uid === 'string' && uid.length > 0 && uid.length <= 128 ? uid : null;
+  } catch {
+    return null;
+  }
 }
 
 export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackViewProps) {
@@ -61,11 +76,23 @@ export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackVie
       }
 
       try {
-        const existingProductIdToken = auth.currentUser ? await auth.currentUser.getIdToken(true) : '';
+        const existingProductUser = auth.currentUser;
+        const existingProductIdToken = existingProductUser ? await existingProductUser.getIdToken(true) : '';
         const customToken = await exchangeBakayiseProductSignInCode(code, existingProductIdToken);
         // The authorization code was removed from the address bar before exchange.
-        // Existing product users keep their current UID; new users receive a local UID.
-        await signInWithCustomToken(auth, customToken);
+        // Refuse a token for another UID before it can replace an existing session.
+        if (existingProductUser && getCustomTokenUidHint(customToken) !== existingProductUser.uid) {
+          throw new Error('The returned account did not match your original Konnector user ID. Your existing account remains unchanged.');
+        }
+        const credential = await signInWithCustomToken(auth, customToken);
+        if (existingProductUser && credential.user.uid !== existingProductUser.uid) {
+          try {
+            await updateCurrentUser(auth, existingProductUser);
+          } catch {
+            await signOut(auth);
+          }
+          throw new Error('The returned account did not match your original Konnector user ID. Your existing account remains unchanged.');
+        }
 
         clearPendingBrokerFlow();
         setStatus('complete');

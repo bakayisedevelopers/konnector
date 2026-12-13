@@ -193,7 +193,8 @@ export async function autoConnectBakayiseIdentity({ user, email = '', password =
     });
     return { connected: true, warning: '' };
   } catch (error) {
-    console.warn('Bakayise account connection did not complete.', error);
+    // The Firebase error may contain provider metadata. Return a generic status
+    // to the UI without logging credentials or account details.
     return { connected: false, warning: getConnectionWarning(error) };
   }
 }

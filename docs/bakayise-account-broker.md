@@ -1,60 +1,60 @@
-# Bakayise central Firebase account flow for Konnector
+# Bakayise account broker for Konnector
 
-## Confirmed product configuration
+## Product configuration
 
+- Central Firebase project: `bakayise-company`
+- Konnector Firebase project: `bakayise-konnector`
 - Product ID: `bakayise-konnector`
-- Product Firebase project: `bakayise-konnector`
-- Production product origin: `https://konnector.bakayise.com`
-- Callback URL: `https://konnector.bakayise.com/auth/bakayise/callback`
-- Firebase Hosting sites in that project: `bakayise-konnector` (`https://bakayise-konnector.web.app`) and `bakayise-konnector-admin` (`https://bakayise-konnector-admin.web.app`). The separate admin custom origin is `https://admin.konnector.bakayise.com`; the central product record should use the main Konnector origin above.
+- Main workspace app: `https://konnector.bakayise.com`
+- Admin app: `https://admin.konnector.bakayise.com`
+- Callback path on both apps: `/auth/bakayise/callback`
+- Firebase Hosting sites: `bakayise-konnector` and `bakayise-konnector-admin`
+- Functions region used by the central client: `us-central1`
 
-The Firebase client configuration and a read-only Firebase Hosting sites query both identify `bakayise-konnector`. There is no checked-in `.firebaserc`, so deployment aliases are not being changed. The custom main origin is the one already used as Konnector's production website.
+Both web apps use the same Konnector Firebase Auth project and the same built frontend. Their origins are allowlisted by the deployed central broker. The Firebase Hosting configuration rewrites the callback path on both Hosting sites to the SPA entry point.
 
-## Product-side flow
+## Automatic connection after Konnector authentication
 
-Konnector keeps its existing Firebase app, Auth instance, Firestore project, security rules, local user IDs, and role data. The central account broker is initialized as a separate named Firebase app from public `VITE_BAKAYISE_FIREBASE_*` values and calls Firebase Functions in `us-central1`. It does not create a central Auth or Firestore client in Konnector.
+Konnector keeps its existing local Firebase Auth user, UID, Firestore records, workspaces, memberships, roles, and rules. After Google or email/password sign-in or sign-up, the app attempts to authenticate the same identity in `bakayise-company`, then calls the central `linkAuthenticatedProductAccount` callable with `productId: "bakayise-konnector"` and a freshly refreshed Konnector ID token.
 
-For Bakayise sign-in, Konnector creates a 256-bit random state with Web Crypto, stores only that state and flow metadata in `sessionStorage`, and redirects to:
+The Google flow uses the Google credential from the successful Konnector sign-in. The email/password flow authenticates against Bakayise with the same credential; it creates a central identity when no central account exists for that credential. The central callable verifies both authenticated identities, requires recent authentication, checks their email addresses agree, and transactionally records the central UID ↔ product UID association. Matching email alone does not authorize the link. Conflicts fail without merging or changing Konnector workspace data.
+
+Connection failures are returned as a non-blocking warning and do not assign Konnector roles or memberships. Konnector access remains based on the local UID and local workspace authorization. Product sign-out also signs out the separate central Firebase Auth session.
+
+## Bakayise-initiated sign-in and sign-up
+
+Konnector generates a 256-bit random state, stores the state and `intent` in `sessionStorage`, and opens:
 
 ```text
-https://bakayise.com/account?product=bakayise-konnector&state=<state>
+https://bakayise.com/account?product=bakayise-konnector&state=<state>&origin=<current-origin>&intent=signin|signup
 ```
 
-At `/auth/bakayise/callback`, Konnector compares the returned state with the saved value before calling `exchangeProductSignIn`. It removes callback query parameters from the address bar before the callable exchange, keeps the one-use code only in memory, and passes the returned custom token directly to Konnector's `signInWithCustomToken`. It does not log or persist either token or code. For a link return, it checks the resulting local Firebase UID against the original UID and signs out if they differ.
+The account page passes the selected intent to `beginProductSignIn`. The deployed central function allowlists callback origins, requires a verified Bakayise account, and stores the product ID, intent, state, origin, target product UID, and five-minute expiry with the one-use code. The callback receives `code` and `state`; the central function does not return an `intent` query parameter because the intent is bound to the server-side code record.
 
-For an existing Konnector account, the **I already have a Konnector account — link it first** route requires sign-in and fresh reauthentication using the current Google or email/password method. Konnector then sends only that user's freshly refreshed local Firebase ID token to `startProductLink`. It stores the random state and original local UID in `sessionStorage` and places the one-use `linkCode` only in the account URL fragment:
+At `/auth/bakayise/callback`, Konnector validates the saved state, expiry, and product before exchanging anything, then removes callback query parameters. If a Konnector user is already signed in, the client refreshes that user's ID token and sends it with the code to `exchangeProductSignIn`. The central function verifies the token and uses that exact local UID. Konnector checks the returned custom token UID before signing in, then Firebase validates the token signature.
 
-```text
-https://bakayise.com/account?product=bakayise-konnector&state=<state>#linkCode=<linkCode>
-```
+The central code enforces intent:
 
-The Bakayise account page must reauthenticate the central account and explicitly confirm the link before calling `completeProductLink`. It must then return through the registered Konnector callback with a one-use sign-in code and the same state.
+- `signin` with no mapped Konnector account and no authenticated Konnector ID token returns a setup/sign-in error before creating a product account.
+- `signup` with no existing Konnector session creates only the selected Konnector product identity. It does not create users in other products.
+- If a recent authenticated Konnector session is supplied, the exchange preserves that UID for either intent.
 
-## Product data and authorization
+The `bakayiseUid`, `bakayiseDisplayName`, and `bakayiseEmail` claims are identity metadata only. They do not grant product access, membership, roles, or administrator permissions.
 
-- Legacy Google and email/password sign-in remain available.
-- Konnector authorizes by its local Firebase UID, workspace member documents, and product roles.
-- `bakayiseUid`, `bakayiseDisplayName`, and `bakayiseEmail` are never used to grant workspace membership or platform administrator access. Display name and email claims are only defaults when Konnector creates missing local profile/member data; existing product records are not overwritten.
-- Product Firestore rules still require product-local verified email and local workspace roles. No rules or server token verification were weakened.
-- Linking does not merge two Konnector UIDs. On conflict, Konnector stops without moving data. A duplicate-account merge would need a trusted, auditable server migration with proof of control of both accounts and a record-by-record ownership plan. Candidate records include `/users/{uid}`, `/users/{uid}/private/profile`, `workspaces/{workspaceId}.ownerId`, `workspaces/{workspaceId}/members/{uid}`, and UID references such as `createdBy`, `actorUid`, `senderUid`, or `assignedToUid` in workspace data.
+## Build configuration
 
-## Required central setup
+The product client uses `VITE_FIREBASE_API_KEY` for Konnector and public `VITE_BAKAYISE_FIREBASE_*` web configuration for the separate central Firebase app. These are client configuration values, not service-account credentials. `.env.example` lists the expected names. Keep actual local build configuration in ignored `.env` files or deployment environment settings; do not commit them. Never put private keys or service-account credentials in Vite variables.
 
-The central Firebase project is `bakayise-company`. This product repository does not contain or configure the central broker callables or product registry. A central operator must create a server-controlled `productIntegrations/bakayise-konnector` record with the verified project ID and callback origin/URL above, configure its custom-token signer, and grant the central callable runtime the required cross-project IAM signing permission on the product signer. Until that record and IAM permission are configured, the central callable is expected to return setup-required; Konnector displays a safe setup message and leaves the local account data unchanged.
+## Central setup verification
 
-For local frontend builds, fill the public configuration in the ignored root `.env` file (the values are public Firebase web configuration, not private credentials):
+The central project has active `beginProductSignIn`, `exchangeProductSignIn`, and `linkAuthenticatedProductAccount` callables in `us-central1`. The deployed function source confirms that `productIntegrations/bakayise-konnector` must exist with `enabled: true`, `firebaseProjectId: "bakayise-konnector"`, and `customTokenSignerServiceAccount` set to a service account in the Konnector project.
 
-```dotenv
-VITE_BAKAYISE_FIREBASE_API_KEY=
-VITE_BAKAYISE_FIREBASE_AUTH_DOMAIN=
-VITE_BAKAYISE_FIREBASE_PROJECT_ID=bakayise-company
-VITE_BAKAYISE_FIREBASE_APP_ID=
-VITE_BAKAYISE_FIREBASE_MESSAGING_SENDER_ID=
-VITE_BAKAYISE_FIREBASE_STORAGE_BUCKET=
-```
+The Firestore REST lookup returned `404 NOT_FOUND` for `productIntegrations/bakayise-konnector`. The central Functions runtime service account (`102283784397-compute@developer.gserviceaccount.com`) has no `roles/iam.serviceAccountTokenCreator` binding on the Konnector service accounts or at the Konnector project level. Therefore the local-auth → central-account association callable is deployed, but full Bakayise-initiated Konnector SSO is blocked until the product integration record and signer IAM permission are configured.
 
-Do not put service-account credentials, token-signing material, or private keys in these variables. The central callable owns signing and product registry validation.
+To enable full SSO, a central project operator must:
 
-## Verification status
+1. Create `productIntegrations/bakayise-konnector` with `enabled: true`, the confirmed Firebase project ID `bakayise-konnector`, and the selected Konnector service-account email in `customTokenSignerServiceAccount`.
+2. Grant the central Functions runtime service account `roles/iam.serviceAccountTokenCreator` on that Konnector service account.
+3. Verify the callable can mint a custom token for the Konnector project, then test both `signin` (mapped identity only) and `signup` (selected product only).
 
-The repository implements the broker client flow and the Firebase Hosting SPA callback route. Compilation can be verified locally. End-to-end sign-in and account linking require the central Firebase public config, deployed central callables, product integration record, and cross-project IAM signer permission. No Firebase Console configuration or deployment is performed by this product-repository change.
+No Konnector Firebase Auth UID, workspace, role, membership, Firestore record, or security rule should be changed to enable this setup.
