@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { auth } from '../lib/firebase.ts';
-import { signOutBakayiseIdentity } from '../lib/bakayiseBroker.ts';
+import { autoConnectBakayiseIdentity, signOutBakayiseIdentity } from '../lib/bakayiseBroker.ts';
 import {
   createWorkspaceWithDefaults,
   ensureUserProfile,
@@ -141,6 +141,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
+        autoConnectBakayiseIdentity({ user: nextUser });
         const tokenResult = await nextUser.getIdTokenResult().catch(() => null);
         const sharedDisplayName = typeof tokenResult?.claims.bakayiseDisplayName === 'string'
           ? tokenResult.claims.bakayiseDisplayName
@@ -148,7 +149,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const sharedEmail = typeof tokenResult?.claims.bakayiseEmail === 'string'
           ? tokenResult.claims.bakayiseEmail
           : '';
-        if (nextUser.emailVerified) {
+        if (nextUser.emailVerified || sharedEmail) {
           await ensureUserProfile({
             uid: nextUser.uid,
             displayName: nextUser.displayName || sharedDisplayName || nextUser.email || sharedEmail || 'Konnector User',

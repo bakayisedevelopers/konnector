@@ -1,15 +1,7 @@
 import { getApps, initializeApp } from 'firebase/app';
 import {
-  browserLocalPersistence,
-  createUserWithEmailAndPassword,
   getAuth,
-  sendEmailVerification,
-  setPersistence,
-  signInWithCredential,
-  signInWithEmailAndPassword,
   signOut,
-  updateProfile,
-  type AuthCredential,
 } from 'firebase/auth';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import type { Functions } from 'firebase/functions';
@@ -21,6 +13,9 @@ const CENTRAL_ACCOUNT_URL = 'https://bakayise.com/account';
 const CENTRAL_APP_NAME = 'bakayise-central-broker';
 const PENDING_FLOW_KEY = 'konnector:bakayise-broker-flow';
 const FLOW_TTL_MS = 30 * 60 * 1000;
+const connectedProductSessions = new Set<string>();
+const connectingProductSessions = new Map<string, Promise<void>>();
+const attemptedProductSessions = new Map<string, number>();
 
 export interface PendingBrokerFlow {
   state: string;
@@ -130,18 +125,18 @@ function getSafeBrokerError(error: unknown): string {
     code === 'functions/failed-precondition' ||
     code === 'functions/not-found'
   ) {
-    return 'Bakayise sign-in is not configured for Konnector yet. Your Konnector account remains available.';
+    return 'Shared account access is not configured for Konnector yet. Your Konnector account remains available.';
   }
   if (message.includes('public bakayise firebase web configuration') || message.includes('configured bakayise firebase app')) {
     return 'Add the public Firebase web configuration for bakayise-company to Konnector’s local environment, then rebuild. No credentials or account data were changed.';
   }
   if (code === 'functions/unauthenticated' || code === 'functions/permission-denied') {
-    return 'Bakayise could not complete this sign-in. Return to Konnector and try again.';
+    return 'Your shared account could not be handed back to Konnector. Return to Konnector and try again.';
   }
   if (code === 'functions/deadline-exceeded' || code === 'functions/unavailable' || code === 'functions/network-request-failed') {
     return 'Bakayise could not be reached. Your Konnector account was not changed; try again later.';
   }
-  return 'Konnector could not complete Bakayise sign-in. Try again or use your existing Konnector sign-in method.';
+  return 'Konnector could not complete shared account access. Try again or use your existing product account.';
 }
 
 export function safeBakayiseBrokerError(error: unknown): Error {
@@ -151,7 +146,7 @@ export function safeBakayiseBrokerError(error: unknown): Error {
 function getConnectionWarning(error: unknown): string {
   const code = String((error as { code?: unknown })?.code || '');
   if (code === 'auth/email-already-in-use' || code === 'auth/account-exists-with-different-credential') {
-    return 'Your Konnector sign-in worked, but this email already uses a different Bakayise sign-in method or password. The Konnector account remains available; use the existing Bakayise method to connect it.';
+    return 'Your Konnector account remains available. The shared account could not be connected automatically; no password or product data was changed.';
   }
   if (code === 'functions/already-exists') {
     return 'Your Konnector sign-in worked, but this account is already connected to a different Bakayise identity. No data was changed. Contact support to resolve it.';
@@ -159,44 +154,34 @@ function getConnectionWarning(error: unknown): string {
   return 'Your Konnector sign-in worked. Bakayise could not connect the account yet; it will retry the next time you sign in.';
 }
 
-export async function autoConnectBakayiseIdentity({ user, email = '', password = '', googleCredential = null }: {
+export function autoConnectBakayiseIdentity({ user }: {
   user: import('firebase/auth').User;
-  email?: string;
-  password?: string;
-  googleCredential?: AuthCredential | null;
-}): Promise<{ connected: boolean; warning: string }> {
-  try {
-    const centralApp = getCentralApp();
-    const centralAuth = getAuth(centralApp);
-    await setPersistence(centralAuth, browserLocalPersistence);
-    if (googleCredential) {
-      await signInWithCredential(centralAuth, googleCredential);
-    } else {
-      if (!email.trim() || !password) throw new Error('The current sign-in credential is unavailable.');
-      try {
-        await signInWithEmailAndPassword(centralAuth, email.trim(), password);
-      } catch (signInError) {
-        if (!['auth/user-not-found', 'auth/invalid-credential'].includes(String((signInError as { code?: unknown })?.code || ''))) throw signInError;
-        const created = await createUserWithEmailAndPassword(centralAuth, email.trim(), password);
-        if (user.displayName?.trim()) await updateProfile(created.user, { displayName: user.displayName.trim() });
-        await sendEmailVerification(created.user).catch(() => null);
-      }
-    }
-    const centralUser = centralAuth.currentUser;
-    if (!centralUser?.email || centralUser.email.trim().toLowerCase() !== String(user.email || '').trim().toLowerCase()) {
-      throw new Error('The signed-in Konnector and Bakayise accounts do not match.');
-    }
-    const productIdToken = await user.getIdToken(true);
-    await httpsCallable(getCentralFunctions(), 'linkAuthenticatedProductAccount')({
-      productId: BAKAYISE_PRODUCT_ID,
-      productIdToken,
-    });
-    return { connected: true, warning: '' };
-  } catch (error) {
-    // The Firebase error may contain provider metadata. Return a generic status
-    // to the UI without logging credentials or account details.
-    return { connected: false, warning: getConnectionWarning(error) };
+}): { connected: boolean; warning: string } {
+  if (!user?.uid || !user.email || !user.emailVerified || connectedProductSessions.has(user.uid)) {
+    return { connected: false, warning: '' };
   }
+  const pending = connectingProductSessions.get(user.uid);
+  if (pending) return { connected: false, warning: '' };
+
+  const now = Date.now();
+  if (now - (attemptedProductSessions.get(user.uid) || 0) < 10_000) {
+    return { connected: false, warning: '' };
+  }
+  attemptedProductSessions.set(user.uid, now);
+  const task = (async () => {
+    try {
+      const productIdToken = await user.getIdToken(true);
+      const result = await httpsCallable<{ productId: string; productIdToken: string }, { connected?: boolean }>(
+        getCentralFunctions(),
+        'connectAuthenticatedProductSession',
+      )({ productId: BAKAYISE_PRODUCT_ID, productIdToken });
+      if (result.data?.connected) connectedProductSessions.add(user.uid);
+    } catch {
+      // Connection runs in the background; local sign-in and workspace access continue.
+    }
+  })().finally(() => connectingProductSessions.delete(user.uid));
+  connectingProductSessions.set(user.uid, task);
+  return { connected: false, warning: '' };
 }
 
 export async function signOutBakayiseIdentity(): Promise<void> {
@@ -253,5 +238,5 @@ export function brokerProductMatchesCallback(): boolean {
 }
 
 export function brokerCallbackErrorMessage(): string {
-  return 'Bakayise sign-in was cancelled or could not be completed. Your Konnector data was not changed.';
+  return 'Shared account access was cancelled or could not be completed. Your Konnector data was not changed.';
 }

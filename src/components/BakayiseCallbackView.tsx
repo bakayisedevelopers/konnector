@@ -56,7 +56,7 @@ export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackVie
       if (!flow || !returnedState || !/^[a-f0-9]{64}$/.test(returnedState) || returnedState !== flow.state || !brokerStateIsUsable(flow) || !brokerProductMatchesCallback()) {
         removeBrokerCallbackParameters();
         clearPendingBrokerFlow();
-        setError('This Bakayise sign-in response could not be matched to the Konnector browser session. Start again from Konnector.');
+        setError('This account response could not be matched to the Konnector browser session. Start again from Konnector.');
         setStatus('error');
         return;
       }
@@ -70,7 +70,7 @@ export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackVie
       }
       if (!code || code.length > 4096) {
         clearPendingBrokerFlow();
-        setError('Bakayise did not return a sign-in code. Return to Konnector and try again.');
+        setError('The shared account handoff did not return a code. Return to Konnector and try again.');
         setStatus('error');
         return;
       }
@@ -119,7 +119,7 @@ export function BakayiseCallbackView({ onComplete, onBack }: BakayiseCallbackVie
         {status === 'complete' && <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-600" />}
         {status === 'error' && <ShieldCheck className="mx-auto h-9 w-9 text-amber-600" />}
         <h1 className="mt-5 text-xl font-bold text-slate-900 dark:text-white">
-          {status === 'working' ? 'Finishing Bakayise sign-in' : status === 'complete' ? 'You’re signed in' : 'Could not complete sign-in'}
+          {status === 'working' ? 'Finishing account access' : status === 'complete' ? 'You’re signed in' : 'Could not complete account access'}
         </h1>
         {status === 'working' && <p className="mt-2 text-sm text-slate-500">Konnector is securely exchanging the one-use sign-in code.</p>}
         {status === 'error' && <p role="alert" className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-300">{error}</p>}
