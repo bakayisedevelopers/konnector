@@ -1,9 +1,10 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { browserLocalPersistence, browserPopupRedirectResolver, browserSessionPersistence, GoogleAuthProvider, initializeAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { resolveKonnectorAuthDomain } from './authDomain.ts';
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-  authDomain: 'bakayise-konnector.firebaseapp.com',
+  authDomain: resolveKonnectorAuthDomain(typeof window === 'undefined' ? '' : window.location.hostname),
   projectId: 'bakayise-konnector',
   storageBucket: 'bakayise-konnector.firebasestorage.app',
   messagingSenderId: '740287338825',
@@ -13,7 +14,13 @@ const firebaseConfig = {
 
 export const productApp = initializeApp(firebaseConfig);
 export const db = getFirestore(productApp);
-export const auth = getAuth(productApp);
+// Firebase's default persistence tries IndexedDB first. On mobile browsers, another
+// suspended tab can hold that database open and cause Auth's DB_TIMEOUT error.
+// Web Storage keeps normal sign-in persistence while avoiding the IndexedDB lock.
+export const auth = initializeAuth(productApp, {
+  persistence: [browserLocalPersistence, browserSessionPersistence],
+  popupRedirectResolver: browserPopupRedirectResolver,
+});
 export const googleProvider = new GoogleAuthProvider();
 
 export enum OperationType {

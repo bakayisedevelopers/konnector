@@ -12,6 +12,135 @@ export interface InternalMetaPhoneDetails {
   verified_name?: string;
 }
 
+export const INTERNAL_META_TEST_CONFIG_PATH = 'meta_internal_test_configs/current';
+export const INTERNAL_META_TEST_INTEGRATION_ID = 'internal_meta_test';
+
+export function internalMetaTestDocumentPaths(workspaceId: string, integrationId = INTERNAL_META_TEST_INTEGRATION_ID) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId) || !/^[A-Za-z0-9_-]{1,128}$/.test(integrationId)) {
+    throw new Error('Invalid internal Meta workspace binding');
+  }
+  return {
+    config: INTERNAL_META_TEST_CONFIG_PATH,
+    integration: `workspaces/${workspaceId}/integrations/${integrationId}`,
+    privateCredentials: `workspaces/${workspaceId}/private_credentials/${integrationId}`,
+    templates: `workspaces/${workspaceId}/templates`,
+    messages: `workspaces/${workspaceId}/messages`,
+    conversations: `workspaces/${workspaceId}/conversations`,
+    webhookEvents: `workspaces/${workspaceId}/meta_webhook_events`,
+  };
+}
+
+export interface InternalMetaWorkspaceConfigRecord {
+  workspaceId?: unknown;
+  integrationId?: unknown;
+  wabaId?: unknown;
+  phoneNumberId?: unknown;
+  connectionStatus?: unknown;
+}
+
+export interface InternalMetaIntegrationRecord {
+  id?: unknown;
+  workspaceId?: unknown;
+  provider?: unknown;
+  mode?: unknown;
+  status?: unknown;
+  healthStatus?: unknown;
+  wabaId?: unknown;
+  phoneNumberId?: unknown;
+  internalTestAccount?: unknown;
+  assetValidationStatus?: unknown;
+}
+
+export interface InternalMetaCredentialRecord {
+  wabaId?: unknown;
+  phoneNumberId?: unknown;
+  internalTestAccount?: unknown;
+  usesPlatformTestCredential?: unknown;
+}
+
+export interface InternalMetaWorkspaceRecord {
+  id?: unknown;
+  isReviewWorkspace?: unknown;
+  environmentMode?: unknown;
+  status?: unknown;
+}
+
+export type InternalMetaBindingResult =
+  | { connected: true; workspaceId: string; integrationId: string; wabaId: string; phoneNumberId: string }
+  | { connected: false; reason: 'configuration_missing' | 'workspace_mismatch' | 'integration_mismatch' | 'asset_mismatch' | 'credential_mismatch' | 'not_verified' };
+
+/** Resolve the one server-configured test workspace. A review flag alone is never a connection. */
+export function resolveVerifiedInternalMetaBinding(
+  config: InternalMetaWorkspaceConfigRecord,
+  workspace: InternalMetaWorkspaceRecord,
+  integration: InternalMetaIntegrationRecord,
+  credentials: InternalMetaCredentialRecord,
+): InternalMetaBindingResult {
+  const workspaceId = typeof config.workspaceId === 'string' ? config.workspaceId : '';
+  const integrationId = typeof config.integrationId === 'string' ? config.integrationId : '';
+  const wabaId = typeof config.wabaId === 'string' ? config.wabaId : '';
+  const phoneNumberId = typeof config.phoneNumberId === 'string' ? config.phoneNumberId : '';
+  if (!workspaceId || integrationId !== INTERNAL_META_TEST_INTEGRATION_ID || !/^\d{1,64}$/.test(wabaId) || !/^\d{1,64}$/.test(phoneNumberId)) {
+    return { connected: false, reason: 'configuration_missing' };
+  }
+  if (workspace.id !== workspaceId || workspace.isReviewWorkspace !== true || workspace.environmentMode !== 'test' || workspace.status !== 'active') {
+    return { connected: false, reason: 'workspace_mismatch' };
+  }
+  if (integration.id !== integrationId || integration.workspaceId !== workspaceId || integration.provider !== 'whatsapp' ||
+      integration.mode !== 'test' || integration.status !== 'connected' || integration.healthStatus !== 'healthy' ||
+      integration.internalTestAccount !== true || integration.assetValidationStatus !== 'verified') {
+    return { connected: false, reason: 'integration_mismatch' };
+  }
+  if (integration.wabaId !== wabaId || integration.phoneNumberId !== phoneNumberId ||
+      credentials.wabaId !== wabaId || credentials.phoneNumberId !== phoneNumberId) {
+    return { connected: false, reason: 'asset_mismatch' };
+  }
+  if (credentials.internalTestAccount !== true || credentials.usesPlatformTestCredential !== true) {
+    return { connected: false, reason: 'credential_mismatch' };
+  }
+  if (config.connectionStatus !== 'verified') return { connected: false, reason: 'not_verified' };
+  return { connected: true, workspaceId, integrationId, wabaId, phoneNumberId };
+}
+
+export function isCanonicalInternalMetaTestAsset(
+  config: InternalMetaWorkspaceConfigRecord,
+  workspaceId: string,
+  integrationId: string,
+  wabaId: string,
+  phoneNumberId: string,
+): boolean {
+  return config.workspaceId === workspaceId && config.integrationId === integrationId &&
+    integrationId === INTERNAL_META_TEST_INTEGRATION_ID && config.wabaId === wabaId && config.phoneNumberId === phoneNumberId;
+}
+
+export function internalMetaConfigMatchesDocuments(
+  config: InternalMetaWorkspaceConfigRecord,
+  integration: InternalMetaIntegrationRecord,
+  credentials: InternalMetaCredentialRecord,
+): boolean {
+  const workspaceId = typeof config.workspaceId === 'string' ? config.workspaceId : '';
+  const integrationId = typeof config.integrationId === 'string' ? config.integrationId : '';
+  const wabaId = typeof config.wabaId === 'string' ? config.wabaId : '';
+  const phoneNumberId = typeof config.phoneNumberId === 'string' ? config.phoneNumberId : '';
+  return Boolean(workspaceId && integrationId === INTERNAL_META_TEST_INTEGRATION_ID && wabaId && phoneNumberId &&
+    integration.id === integrationId && integration.workspaceId === workspaceId && integration.provider === 'whatsapp' && integration.mode === 'test' &&
+    integration.wabaId === wabaId && integration.phoneNumberId === phoneNumberId &&
+    credentials.wabaId === wabaId && credentials.phoneNumberId === phoneNumberId &&
+    credentials.internalTestAccount === true && credentials.usesPlatformTestCredential === true);
+}
+
+export function resolveInternalMetaWebhookTarget(
+  config: InternalMetaWorkspaceConfigRecord,
+  workspace: InternalMetaWorkspaceRecord,
+  integration: InternalMetaIntegrationRecord,
+  credentials: InternalMetaCredentialRecord,
+  event: { wabaId: string; phoneNumberId: string },
+): string | null {
+  if (!isCanonicalInternalMetaTestAsset(config, String(config.workspaceId || ''), INTERNAL_META_TEST_INTEGRATION_ID, event.wabaId, event.phoneNumberId)) return null;
+  const binding = resolveVerifiedInternalMetaBinding(config, workspace, integration, credentials);
+  return binding.connected ? binding.workspaceId : null;
+}
+
 export function normalizeE164(value: unknown): string {
   if (typeof value !== 'string') throw new Error('Phone number must be text');
   const normalized = value.trim().replace(/[ ()-]/g, '');
@@ -57,17 +186,69 @@ export function validateInternalMetaTestInput(value: unknown): InternalMetaTestI
   };
 }
 
-export function sanitizeMetaError(error: unknown): { httpStatus: number | null; metaCode: string | null; message: string } {
+export interface SanitizedMetaError {
+  httpStatus: number | null;
+  metaCode: string | null;
+  metaSubcode: string | null;
+  errorType: string | null;
+  category: string;
+  stage: string | null;
+  message: string;
+}
+
+export function sanitizeMetaError(error: unknown, sensitiveValues: string[] = []): SanitizedMetaError {
   const source = error && typeof error === 'object' ? error as Record<string, unknown> : {};
   const status = Number(source.status);
   const rawCode = source.metaCode;
   const metaCode = typeof rawCode === 'number' && Number.isFinite(rawCode)
     ? String(rawCode)
     : typeof rawCode === 'string' && /^[A-Z0-9_-]{1,40}$/i.test(rawCode) ? rawCode : null;
+  const rawSubcode = source.metaSubcode;
+  const metaSubcode = typeof rawSubcode === 'number' && Number.isFinite(rawSubcode)
+    ? String(rawSubcode)
+    : typeof rawSubcode === 'string' && /^\d{1,12}$/.test(rawSubcode) ? rawSubcode : null;
+  const rawType = source.metaType;
+  const errorType = typeof rawType === 'string' && /^[A-Za-z0-9_ -]{1,60}$/.test(rawType) ? rawType : null;
+  const stage = typeof source.metaStage === 'string' && /^[a-z0-9_-]{1,60}$/i.test(source.metaStage) ? source.metaStage : null;
+  const numericCode = Number(metaCode);
+  let category = 'meta_api_error';
+  if (metaCode === 'WABA_ID_MISMATCH' || metaCode === 'PHONE_NUMBER_NOT_IN_WABA' || metaCode === 'TEST_PHONE_NUMBER_MISMATCH') {
+    category = 'asset_mismatch';
+  } else if (metaCode === 'MISSING_WHATSAPP_PERMISSION') {
+    category = 'insufficient_permissions';
+  } else if (numericCode === 190 && metaSubcode === '463') {
+    category = 'credential_expired';
+  } else if (numericCode === 190) {
+    category = 'authentication_failed';
+  } else if (numericCode === 10 || numericCode === 200 || status === 403) {
+    category = 'insufficient_permissions';
+  } else if (numericCode === 100 || numericCode === 803) {
+    category = 'asset_invalid_or_inaccessible';
+  } else if (status >= 500 && status <= 599) {
+    category = 'meta_service_error';
+  } else if (!metaCode && !Number.isInteger(status)) {
+    category = 'network_error';
+  }
+  let message = typeof source.message === 'string' ? source.message : 'Meta API request failed.';
+  for (const value of sensitiveValues) {
+    if (value.length >= 6) message = message.replaceAll(value, '[redacted]');
+  }
+  message = message
+    .replace(/\b((?:access_token|appsecret_proof|client_secret|client_access_token))\s*[:=]\s*[^\s&,;]+/gi, '$1=[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [redacted]')
+    .replace(/\bEAA[A-Za-z0-9_-]{20,}\b/g, '[redacted token]')
+    .replace(/([?&](?:access_token|appsecret_proof|client_secret)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 500) || 'Meta API request failed.';
   return {
     httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
     metaCode,
-    message: 'Meta API request failed. Review the connection, permissions, and test asset configuration.',
+    metaSubcode,
+    errorType,
+    category,
+    stage,
+    message,
   };
 }
 

@@ -1,11 +1,19 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, onIdTokenChanged, signOut, type User } from 'firebase/auth';
 import { auth } from '../lib/firebase.ts';
-import { autoConnectBakayiseIdentity, signOutBakayiseIdentity } from '../lib/bakayiseBroker.ts';
+import {
+  autoConnectBakayiseIdentity,
+  beginBakayiseHandoffFromCurrentCentralSession,
+  getBakayiseCentralAuth,
+  shouldAutoResumeBakayiseSession,
+  signOutBakayiseIdentity,
+} from '../lib/bakayiseBroker.ts';
+import { clearRememberedWorkspaceDeepLink, clearWorkspaceDeepLink, rememberWorkspaceDeepLink, resolveWorkspaceSelection, WORKSPACE_QUERY_PARAM } from '../lib/workspaceSelection.ts';
 import {
   createWorkspaceWithDefaults,
   ensureUserProfile,
   fetchUserWorkspaces,
+  findVerifiedInternalMetaWorkspaces,
   loadWorkspaceBundle,
 } from '../lib/firestoreService.ts';
 import type {
@@ -46,6 +54,9 @@ interface AppContextValue {
   user: User | null;
   isSuperAdmin: boolean;
   workspaces: Workspace[];
+  workspaceLinkRequestId: string | null;
+  workspaceLinkRequestStatus: 'checking' | 'unavailable' | 'error' | null;
+  verifiedInternalMetaWorkspaces: Workspace[];
   activeWorkspace: Workspace | null;
   activeRole: WorkspaceRole | null;
   bundle: WorkspaceDataBundle;
@@ -53,6 +64,7 @@ interface AppContextValue {
   runtimeConfig: PublicRuntimeConfig;
   setActiveWorkspaceId: (id: string) => void;
   refreshWorkspaces: () => Promise<void>;
+  dismissWorkspaceLinkRequest: () => void;
   refreshBundle: () => Promise<void>;
   createWorkspace: (params: Parameters<typeof createWorkspaceWithDefaults>[0]) => Promise<Workspace>;
   logout: () => Promise<void>;
@@ -89,14 +101,29 @@ const AppContext = createContext<AppContextValue | null>(null);
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [centralUser, setCentralUser] = useState<User | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [verifiedInternalMetaWorkspaces, setVerifiedInternalMetaWorkspaces] = useState<Workspace[]>([]);
   const [rolesByWorkspace, setRolesByWorkspace] = useState<Record<string, WorkspaceRole>>({});
   const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string | null>(() => {
     return typeof window !== 'undefined' ? window.localStorage.getItem('konnector_active_ws') : null;
   });
+  const [workspaceLinkRequestId, setWorkspaceLinkRequestId] = useState<string | null>(() => (
+    typeof window !== 'undefined' ? rememberWorkspaceDeepLink(window.location.href) : null
+  ));
+  const pendingWorkspaceDeepLink = useRef<string | null>(workspaceLinkRequestId);
+  const [workspaceLinkRequestStatus, setWorkspaceLinkRequestStatus] = useState<'checking' | 'unavailable' | 'error' | null>(
+    workspaceLinkRequestId ? 'checking' : null,
+  );
   const [bundle, setBundle] = useState<WorkspaceDataBundle>(EMPTY_BUNDLE);
   const [loadingBundle, setLoadingBundle] = useState(false);
   const [runtimeConfig, setRuntimeConfig] = useState<PublicRuntimeConfig>(DEFAULT_RUNTIME);
+
+  useEffect(() => {
+    const centralAuth = getBakayiseCentralAuth();
+    if (!centralAuth) return undefined;
+    return onAuthStateChanged(centralAuth, setCentralUser, () => setCentralUser(null));
+  }, []);
 
   useEffect(() => {
     fetch('/api/config/public')
@@ -125,24 +152,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshWorkspaces = useCallback(async () => {
     if (!auth.currentUser) {
       setWorkspaces([]);
+      setVerifiedInternalMetaWorkspaces([]);
       setRolesByWorkspace({});
       return;
     }
-    const { workspaces: list, rolesByWorkspace: roles } = await fetchUserWorkspaces(auth.currentUser.uid);
+    const requestedWorkspaceId = pendingWorkspaceDeepLink.current;
+    if (requestedWorkspaceId) setWorkspaceLinkRequestStatus('checking');
+    let list: Workspace[];
+    let roles: Record<string, WorkspaceRole>;
+    try {
+      const fetched = await fetchUserWorkspaces(auth.currentUser.uid);
+      list = fetched.workspaces;
+      roles = fetched.rolesByWorkspace;
+    } catch (error) {
+      if (requestedWorkspaceId) setWorkspaceLinkRequestStatus('error');
+      throw error;
+    }
+    const verifiedInternalWorkspaces = await findVerifiedInternalMetaWorkspaces(list);
     setWorkspaces(list);
+    setVerifiedInternalMetaWorkspaces(verifiedInternalWorkspaces);
     setRolesByWorkspace(roles);
-    setActiveWorkspaceIdState((prev) => {
-      if (prev && list.some((w) => w.id === prev)) return prev;
-      return list[0]?.id || null;
-    });
+    const savedWorkspaceId = typeof window !== 'undefined' ? window.localStorage.getItem('konnector_active_ws') : null;
+    const selection = resolveWorkspaceSelection(requestedWorkspaceId, savedWorkspaceId, list.map((workspace) => workspace.id));
+    if (selection.requestStatus === 'unavailable') {
+      setWorkspaceLinkRequestStatus('unavailable');
+      setActiveWorkspaceIdState(null);
+      setBundle(EMPTY_BUNDLE);
+      return;
+    }
+    const nextWorkspaceId = selection.workspaceId;
+    setActiveWorkspaceIdState(nextWorkspaceId);
+    if (typeof window !== 'undefined') {
+      if (nextWorkspaceId) window.localStorage.setItem('konnector_active_ws', nextWorkspaceId);
+      else window.localStorage.removeItem('konnector_active_ws');
+      if (selection.requestStatus === 'authorized' && requestedWorkspaceId) {
+        pendingWorkspaceDeepLink.current = null;
+        setWorkspaceLinkRequestId(null);
+        setWorkspaceLinkRequestStatus(null);
+        clearRememberedWorkspaceDeepLink();
+        window.history.replaceState(window.history.state, '', clearWorkspaceDeepLink(window.location.href));
+      }
+    }
   }, []);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+    const unsub = onIdTokenChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
-        autoConnectBakayiseIdentity({ user: nextUser });
         const tokenResult = await nextUser.getIdTokenResult().catch(() => null);
+        if (typeof tokenResult?.claims.bakayiseUid === 'string') {
+          void autoConnectBakayiseIdentity({ user: nextUser });
+        }
         const sharedDisplayName = typeof tokenResult?.claims.bakayiseDisplayName === 'string'
           ? tokenResult.claims.bakayiseDisplayName
           : '';
@@ -159,6 +219,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await refreshWorkspaces().catch(() => {});
       } else {
         setWorkspaces([]);
+        setVerifiedInternalMetaWorkspaces([]);
         setRolesByWorkspace({});
         setBundle(EMPTY_BUNDLE);
       }
@@ -167,7 +228,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return unsub;
   }, [refreshWorkspaces]);
 
-  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0] || null;
+  const centralResumeAttempted = useRef('');
+  useEffect(() => {
+    if (!authReady || user || !centralUser || !shouldAutoResumeBakayiseSession()) return;
+    const pathname = typeof window === 'undefined' ? '' : window.location.pathname;
+    if (pathname === '/auth/bakayise/callback' || pathname === '/auth/bakayise/migration-callback') return;
+    if (centralResumeAttempted.current === centralUser.uid) return;
+    centralResumeAttempted.current = centralUser.uid;
+    void beginBakayiseHandoffFromCurrentCentralSession().catch(() => {});
+  }, [authReady, user, centralUser]);
+
+  const explicitWorkspaceBlocked = Boolean(pendingWorkspaceDeepLink.current && workspaceLinkRequestStatus);
+  const activeWorkspace = explicitWorkspaceBlocked
+    ? null
+    : workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0] || null;
   const activeRole = activeWorkspace ? rolesByWorkspace[activeWorkspace.id] || null : null;
   const isSuperAdmin = Boolean(
     user?.emailVerified && ['developer.obie@gmail.com', 'bakayise.developers@gmail.com'].includes(user.email?.trim().toLowerCase() || '')
@@ -226,6 +300,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const dismissWorkspaceLinkRequest = () => {
+    pendingWorkspaceDeepLink.current = null;
+    setWorkspaceLinkRequestId(null);
+    setWorkspaceLinkRequestStatus(null);
+    clearRememberedWorkspaceDeepLink();
+    if (typeof window !== 'undefined' && new URL(window.location.href).searchParams.has(WORKSPACE_QUERY_PARAM)) {
+      window.history.replaceState(window.history.state, '', clearWorkspaceDeepLink(window.location.href));
+    }
+    const savedWorkspaceId = typeof window !== 'undefined' ? window.localStorage.getItem('konnector_active_ws') : null;
+    const nextWorkspaceId = resolveWorkspaceSelection(null, savedWorkspaceId, workspaces.map((workspace) => workspace.id)).workspaceId;
+    if (nextWorkspaceId) setActiveWorkspaceId(nextWorkspaceId);
+    else setActiveWorkspaceIdState(null);
+  };
+
   const createWorkspace = async (params: Parameters<typeof createWorkspaceWithDefaults>[0]) => {
     const ws = await createWorkspaceWithDefaults(params);
     await refreshWorkspaces();
@@ -244,6 +332,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         user,
         isSuperAdmin,
         workspaces,
+        workspaceLinkRequestId,
+        workspaceLinkRequestStatus,
+        verifiedInternalMetaWorkspaces,
         activeWorkspace,
         activeRole,
         bundle,
@@ -251,6 +342,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         runtimeConfig,
         setActiveWorkspaceId,
         refreshWorkspaces,
+        dismissWorkspaceLinkRequest,
         refreshBundle,
         createWorkspace,
         logout,

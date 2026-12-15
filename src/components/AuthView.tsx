@@ -2,17 +2,29 @@ import React, { useState } from 'react';
 import { sendPasswordResetEmail, signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
 import { ArrowLeft, CheckCircle2, Mail, ShieldCheck } from 'lucide-react';
 import { auth, googleProvider } from '../lib/firebase.ts';
+import { getFriendlyFirebaseAuthError } from '../lib/authErrors.ts';
 import { autoConnectBakayiseIdentity, beginBakayiseProductSignIn } from '../lib/bakayiseBroker.ts';
 import { BrandMark } from './BrandMark.tsx';
 
 interface AuthViewProps {
   initialMode?: 'signin' | 'signup';
   allowSignup?: boolean;
+  allowSharedAccountSignIn?: boolean;
+  sharedAccountButtonLabel?: string;
+  showBackButton?: boolean;
   onBack: () => void;
   onOpenLegal: (type: 'privacy' | 'terms') => void;
 }
 
-export function AuthView({ initialMode = 'signin', allowSignup = true, onBack, onOpenLegal }: AuthViewProps) {
+export function AuthView({
+  initialMode = 'signin',
+  allowSignup = true,
+  allowSharedAccountSignIn = allowSignup,
+  sharedAccountButtonLabel,
+  showBackButton = true,
+  onBack,
+  onOpenLegal,
+}: AuthViewProps) {
   const [mode, setMode] = useState<'signin' | 'signup' | 'reset'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -31,10 +43,10 @@ export function AuthView({ initialMode = 'signin', allowSignup = true, onBack, o
     setLoading(true);
     try {
       const result = await signInWithPopup(auth, googleProvider);
-      const connection = autoConnectBakayiseIdentity({ user: result.user });
+      const connection = await autoConnectBakayiseIdentity({ user: result.user, interactive: true });
       if (connection.warning) setNotice(connection.warning);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      setError(getFriendlyFirebaseAuthError(err, 'Google Sign-In failed.'));
     } finally {
       setLoading(false);
     }
@@ -65,10 +77,10 @@ export function AuthView({ initialMode = 'signin', allowSignup = true, onBack, o
         return;
       }
       const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
-      const connection = autoConnectBakayiseIdentity({ user: credential.user });
+      const connection = await autoConnectBakayiseIdentity({ user: credential.user, interactive: true });
       if (connection.warning) setNotice(connection.warning);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      setError(getFriendlyFirebaseAuthError(err, 'Authentication failed.'));
     } finally {
       setLoading(false);
     }
@@ -76,8 +88,8 @@ export function AuthView({ initialMode = 'signin', allowSignup = true, onBack, o
 
   return (
     <div className="min-h-screen bg-stone-50 dark:bg-zinc-950 flex flex-col justify-between p-6">
-      <div className="max-w-6xl w-full mx-auto flex items-center justify-between">
-        <button type="button" onClick={onBack} className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"><ArrowLeft className="w-4 h-4" />Back to Konnector</button>
+      <div className={`max-w-6xl w-full mx-auto flex items-center ${showBackButton ? 'justify-between' : 'justify-end'}`}>
+        {showBackButton && <button type="button" onClick={onBack} className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"><ArrowLeft className="w-4 h-4" />Back to Konnector</button>}
         <BrandMark />
       </div>
 
@@ -90,10 +102,10 @@ export function AuthView({ initialMode = 'signin', allowSignup = true, onBack, o
         {error && <div role="alert" className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs leading-5 text-red-700 dark:text-red-300">{error}</div>}
         {notice && <div role="status" className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs leading-5 text-emerald-700 dark:text-emerald-300 flex items-start gap-2"><CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" /><span>{notice}</span></div>}
 
-        {allowSignup && <div className="space-y-2">
+        {allowSharedAccountSignIn && <div className="space-y-2">
           {mode === 'signup' && <label className="flex items-start gap-2.5 text-xs leading-5 text-slate-600 dark:text-slate-400"><input type="checkbox" checked={popiaAccepted} onChange={(event) => setPopiaAccepted(event.target.checked)} className="mt-0.5 rounded border-slate-300 text-lime-600 focus:ring-lime-500" /><span>I acknowledge the draft <button type="button" onClick={() => onOpenLegal('privacy')} className="text-emerald-700 dark:text-lime-400 underline">Privacy Policy</button> and <button type="button" onClick={() => onOpenLegal('terms')} className="text-emerald-700 dark:text-lime-400 underline">Terms of Service</button>.</span></label>}
           <button type="button" disabled={loading || (mode === 'signup' && !popiaAccepted)} onClick={handleBrokerSignIn} className="w-full flex items-center justify-center gap-2.5 px-4 py-3 text-sm font-semibold rounded-lg bg-slate-950 text-white dark:bg-white dark:text-slate-950 hover:opacity-90 transition-colors disabled:opacity-50">
-            <ShieldCheck className="w-4 h-4" />{loading ? 'Opening account access…' : mode === 'signup' ? 'Create or use your shared account' : 'Continue to your account'}
+            <ShieldCheck className="w-4 h-4" />{loading ? 'Opening account access…' : sharedAccountButtonLabel || (mode === 'signup' ? 'Create or use your shared account' : 'Continue to your account')}
           </button>
           <p className="text-center text-xs text-slate-500">Your shared account gives you access to Bakayise products. Existing product accounts connect automatically when you are signed in.</p>
         </div>}

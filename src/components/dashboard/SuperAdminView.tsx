@@ -27,6 +27,7 @@ import { db } from '../../lib/firebase.ts';
 import { DEFAULT_PRICING_MATRIX } from '../../shared/constants.ts';
 import type { PlatformConfig, ProviderPricing, Workspace } from '../../shared/types.ts';
 import { MetaTestDiagnostics } from './MetaTestDiagnostics.tsx';
+import { MetaReviewWorkspaceAccess } from './MetaReviewWorkspaceAccess.tsx';
 
 interface AdminServerOverview {
   platformConfig: PlatformConfig;
@@ -350,6 +351,7 @@ export function SuperAdminView() {
             <section id="meta-test" className="scroll-mt-28">
               <SectionHeading eyebrow="Internal testing" title="WhatsApp test lab" description="Check the server-side Meta connection, confirm test assets, and sync templates without exposing platform credentials." icon={Wifi} />
               <MetaTestDiagnostics />
+              <MetaReviewWorkspaceAccess />
             </section>
 
             <section id="workspaces" className="scroll-mt-28">

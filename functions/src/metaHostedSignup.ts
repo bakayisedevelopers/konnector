@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Express, Request, Response } from 'express';
+import { metaGraphRequest } from './metaTemplates.js';
 
 export interface MetaWebhookChange {
   id: string;
@@ -181,12 +182,18 @@ export async function discoverCustomerPhoneNumbers(
     const url = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(wabaId)}/phone_numbers`);
     url.searchParams.set('fields', 'id,display_phone_number,verified_name,quality_rating,code_verification_status,platform_type');
     if (after) url.searchParams.set('after', after);
-    const response = await request(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${customerBusinessToken}` },
-    });
-    const body = await response.json() as { data?: unknown; paging?: { next?: unknown; cursors?: { after?: unknown } } };
-    if (!response.ok || !Array.isArray(body.data)) throw new Error('Meta phone number discovery failed');
+    let body: { data?: unknown; paging?: { next?: unknown; cursors?: { after?: unknown } } };
+    try {
+      body = await metaGraphRequest<typeof body>(url.toString(), customerBusinessToken, { method: 'GET' }, request);
+    } catch (error) {
+      if (error && typeof error === 'object') Object.assign(error, { metaStage: 'phone_numbers_lookup' });
+      throw error;
+    }
+    if (!Array.isArray(body.data)) {
+      throw Object.assign(new Error('Meta returned an invalid phone-number listing response.'), {
+        status: 502, metaCode: 'INVALID_PHONE_NUMBERS_RESPONSE', metaStage: 'phone_numbers_lookup',
+      });
+    }
     for (const entry of body.data) {
       if (!entry || typeof entry !== 'object') continue;
       const phone = entry as Record<string, unknown>;

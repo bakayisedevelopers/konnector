@@ -9,6 +9,9 @@ interface Diagnostics {
   appIdConfigured: boolean;
   onboardingEnabled: boolean;
   workspaceId?: string;
+  workspaceName?: string | null;
+  workspaceRole?: string | null;
+  workspaceMembershipStatus?: string;
   wabaId?: string | null;
   wabaName?: string | null;
   phoneNumberId?: string | null;
@@ -18,6 +21,10 @@ interface Diagnostics {
   authorizedRecipients?: string[];
   authorizedRecipientsForForm?: string[];
   assetValidationStatus?: string;
+  assetValidationError?: { httpStatus: number | null; metaCode: string | null; metaSubcode: string | null; errorType: string | null; category: string; stage: string | null; message: string } | null;
+  graphApiVersion?: string;
+  permissionValidationStatus?: string;
+  liveGrantedPermissions?: string[];
   connectionStatus?: string;
   grantedPermissions?: string[];
   wabaSubscriptionStatus?: string;
@@ -29,13 +36,14 @@ interface Diagnostics {
   templateSyncStatus?: string;
   templateSyncAt?: string | null;
   templateCount?: number;
-  recentMetaErrors?: Array<{ operation: string; httpStatus: number | null; metaCode: string | null; message: string; occurredAt: string }>;
+  workspaceMetaTemplateCount?: number | null;
+  recentMetaErrors?: Array<{ operation: string; category?: string; stage?: string | null; httpStatus: number | null; metaCode: string | null; metaSubcode?: string | null; errorType?: string | null; message: string; occurredAt: string }>;
 }
 
 const initial = { wabaId: '', phoneNumberId: '', testPhoneNumber: '', recipients: '' };
 
 export function MetaTestDiagnostics() {
-  const { apiFetch, refreshWorkspaces, setActiveWorkspaceId } = useApp();
+  const { user, apiFetch, refreshWorkspaces, refreshBundle, setActiveWorkspaceId } = useApp();
   const [data, setData] = useState<Diagnostics | null>(null);
   const [form, setForm] = useState(initial);
   const [busy, setBusy] = useState(false);
@@ -85,7 +93,7 @@ export function MetaTestDiagnostics() {
         const result = await apiFetch<{ count: number; source: string }>('/api/admin/meta-test/templates/sync', { method: 'POST' });
         setNotice(`Synchronized ${result.count} templates from ${result.source}.`);
       }
-      await load();
+      await Promise.all([load(), refreshWorkspaces(), refreshBundle()]);
     } catch (err) { setError(err instanceof Error ? err.message : 'Meta diagnostic action failed.'); }
     finally { setBusy(false); }
   };
@@ -120,16 +128,38 @@ export function MetaTestDiagnostics() {
         {value('Credential', data?.credentialConfigured ? 'Configured · server-side Secret Manager' : 'Not configured')}
         {value('Meta App ID', data?.appIdConfigured ? 'Configured' : 'Missing')}
         {value('Customer onboarding', data?.onboardingEnabled ? 'Enabled' : 'Disabled')}
+        {value('Internal test workspace', data?.workspaceName ? `${data.workspaceName} · ${data.workspaceRole || data.workspaceMembershipStatus || 'access pending'}` : data?.workspaceMembershipStatus)}
+        {value('Workspace ID', data?.workspaceId)}
+        {value('Admin Firebase UID', user?.uid)}
         {value('WABA', data?.wabaName ? `${data.wabaName} · ${data.wabaId || ''}` : data?.wabaId)}
         {value('Phone number ID', data?.phoneNumberId)}
         {value('Verified sender', data?.verifiedPhoneNumber || data?.testPhoneNumber)}
         {value('Meta asset validation', data?.assetValidationStatus)}
+        {value('Graph API version', data?.graphApiVersion)}
+        {value('Permission check', data?.permissionValidationStatus)}
+        {value('Live token permissions', data?.liveGrantedPermissions?.join(', '))}
         {value('WABA app subscription', data?.wabaSubscriptionStatus)}
         {value('Permissions', data?.grantedPermissions?.join(', '))}
         {value('Last inbound event', data?.lastIncomingWebhookAt ? `${data.lastIncomingWebhookEvent || 'WhatsApp event'} · ${new Date(data.lastIncomingWebhookAt).toLocaleString()}` : null)}
         {value('Last outgoing message', data?.lastSuccessfulOutgoingMessageAt ? `${data.lastOutgoingMessageStatus || 'sent'} · ${new Date(data.lastSuccessfulOutgoingMessageAt).toLocaleString()}` : null)}
         {value('Template sync', data?.templateSyncAt ? `${data.templateSyncStatus} · ${data.templateCount || 0} · ${new Date(data.templateSyncAt).toLocaleString()}` : data?.templateSyncStatus)}
+        {value('Meta templates in this workspace', data?.workspaceMetaTemplateCount)}
       </div>
+      {data?.assetValidationError && (
+        <div role="status" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs leading-5 text-rose-900 dark:border-rose-400/20 dark:bg-rose-400/10 dark:text-rose-100">
+          <div className="font-semibold">Meta validation: {data.assetValidationError.category.replaceAll('_', ' ')}</div>
+          <div className="mt-1 text-rose-800/90 dark:text-rose-100/80">
+            {[
+              data.assetValidationError.stage ? `Step: ${data.assetValidationError.stage.replaceAll('_', ' ')}` : '',
+              data.assetValidationError.httpStatus ? `HTTP ${data.assetValidationError.httpStatus}` : '',
+              data.assetValidationError.metaCode ? `Meta code ${data.assetValidationError.metaCode}` : '',
+              data.assetValidationError.metaSubcode ? `subcode ${data.assetValidationError.metaSubcode}` : '',
+              data.assetValidationError.errorType || '',
+            ].filter(Boolean).join(' · ')}
+          </div>
+          <p className="mt-1">{data.assetValidationError.message}</p>
+        </div>
+      )}
       <div className="rounded-xl border border-sky-200/80 bg-sky-50/70 px-4 py-3 text-xs leading-5 text-sky-900 dark:border-sky-300/10 dark:bg-sky-300/[0.06] dark:text-sky-200"><p className="font-semibold">Webhook field subscriptions are separate</p><p className="mt-1 text-sky-800/90 dark:text-sky-200/80">This panel checks the app’s WABA subscription. In Meta Developer Dashboard, subscribe to <span className="rounded bg-white/70 px-1 font-mono dark:bg-black/20">messages</span> for messages and statuses, <span className="rounded bg-white/70 px-1 font-mono dark:bg-black/20">message_template_status_update</span> for template updates, and <span className="rounded bg-white/70 px-1 font-mono dark:bg-black/20">account_update</span> for hosted onboarding events.</p></div>
       {Boolean(data?.authorizedRecipients?.length) && <p className="rounded-xl bg-slate-50 px-4 py-3 text-xs text-slate-600 dark:bg-white/[0.03] dark:text-slate-400">Authorized test recipients (masked): <span className="font-mono font-semibold">{data?.authorizedRecipients?.join(', ')}</span></p>}
 
@@ -161,10 +191,10 @@ export function MetaTestDiagnostics() {
       {data?.recentMetaErrors?.length ? (
         <div className="space-y-2">
           <h3 className="flex items-center gap-2 text-xs font-semibold"><ShieldCheck className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" /> Recent sanitized Meta errors</h3>
-          {data.recentMetaErrors.map((item, index) => <div key={`${item.operation}-${item.occurredAt}-${index}`} className="rounded-xl border border-amber-200/70 bg-amber-50/70 p-3.5 text-xs leading-5 text-amber-950 dark:border-amber-300/10 dark:bg-amber-300/[0.05] dark:text-amber-100"><span className="font-semibold">{item.operation}</span><span className="mx-1.5 text-amber-700/50">·</span>HTTP {item.httpStatus ?? '—'}<span className="mx-1.5 text-amber-700/50">·</span>code {item.metaCode || '—'}<p className="mt-1 text-amber-900/80 dark:text-amber-100/75">{item.message}</p></div>)}
+          {data.recentMetaErrors.map((item, index) => <div key={`${item.operation}-${item.occurredAt}-${index}`} className="rounded-xl border border-amber-200/70 bg-amber-50/70 p-3.5 text-xs leading-5 text-amber-950 dark:border-amber-300/10 dark:bg-amber-300/[0.05] dark:text-amber-100"><span className="font-semibold">{item.operation}</span>{item.category && <><span className="mx-1.5 text-amber-700/50">·</span>{item.category.replaceAll('_', ' ')}</>}<span className="mx-1.5 text-amber-700/50">·</span>HTTP {item.httpStatus ?? '—'}<span className="mx-1.5 text-amber-700/50">·</span>code {item.metaCode || '—'}{item.metaSubcode && <><span className="mx-1.5 text-amber-700/50">·</span>subcode {item.metaSubcode}</>}<p className="mt-1 text-amber-900/80 dark:text-amber-100/75">{item.message}</p></div>)}
         </div>
       ) : null}
-      <a className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-800 transition hover:text-emerald-950 dark:text-lime-300 dark:hover:text-lime-200" href="https://konnector.bakayise.com" target="_blank" rel="noreferrer">Open the Konnector workspace to test messages <span aria-hidden="true">↗</span></a>
+      <a className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-800 transition hover:text-emerald-950 dark:text-lime-300 dark:hover:text-lime-200" href={data?.workspaceId ? `https://konnector.bakayise.com/?workspaceId=${encodeURIComponent(data.workspaceId)}` : 'https://konnector.bakayise.com'} target="_blank" rel="noreferrer">Open the internal test workspace <span aria-hidden="true">↗</span></a>
     </section>
   );
 }

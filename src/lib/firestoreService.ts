@@ -40,6 +40,8 @@ import type {
   WorkspaceRole,
 } from '../shared/types.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import { isVerifiedInternalMetaIntegration } from './internalMetaWorkspace.ts';
+import { workspaceIdsForAuthenticatedUser } from './workspaceSelection.ts';
 
 export function makeSafeId(prefix: string): string {
   const random = crypto.randomUUID().replace(/-/g, '').slice(0, 14);
@@ -98,14 +100,15 @@ export async function fetchUserWorkspaces(uid: string): Promise<{
   try {
     const memberQ = query(collectionGroup(db, 'members'), where('uid', '==', uid), limit(30));
     const memberSnap = await getDocs(memberQ);
-    const workspaceIds: string[] = [];
+    const memberships: WorkspaceMember[] = [];
     memberSnap.forEach((d) => {
       const data = d.data() as WorkspaceMember;
-      if (data.workspaceId) {
-        rolesByWorkspace[data.workspaceId] = data.role;
-        workspaceIds.push(data.workspaceId);
-      }
+      memberships.push(data);
     });
+    const workspaceIds = workspaceIdsForAuthenticatedUser(uid, memberships);
+    for (const membership of memberships) {
+      if (workspaceIds.includes(membership.workspaceId)) rolesByWorkspace[membership.workspaceId] = membership.role;
+    }
 
     const ownedQ = query(collection(db, 'workspaces'), where('ownerId', '==', uid), limit(30));
     const ownedSnap = await getDocs(ownedQ);
@@ -136,6 +139,21 @@ export async function fetchUserWorkspaces(uid: string): Promise<{
     workspaces: Array.from(workspaceMap.values()),
     rolesByWorkspace,
   };
+}
+
+export async function findVerifiedInternalMetaWorkspaces(workspaces: Workspace[]): Promise<Workspace[]> {
+  const candidates = workspaces.filter((workspace) => workspace.isReviewWorkspace === true && workspace.environmentMode === 'test' && workspace.status === 'active');
+  const checks = await Promise.all(candidates.map(async (workspace) => {
+    try {
+      const snapshot = await getDoc(doc(db, 'workspaces', workspace.id, 'integrations', 'internal_meta_test'));
+      const integration = snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } as Integration : null;
+      return isVerifiedInternalMetaIntegration(workspace, integration) ? workspace : null;
+    } catch {
+      // The Firestore read is allowed only for an administrator or a member of this workspace.
+      return null;
+    }
+  }));
+  return checks.filter((workspace): workspace is Workspace => workspace !== null);
 }
 
 export async function createWorkspaceWithDefaults(params: {

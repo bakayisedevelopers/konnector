@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   doc,
+  onSnapshot,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -18,6 +19,8 @@ import {
 } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { auth, db } from '../../lib/firebase.ts';
+import { formatCustomerServiceWindow, timestampToDate } from '../../lib/customerServiceWindow.ts';
+import { selectWorkspaceWhatsAppIntegration } from '../../lib/internalMetaWorkspace.ts';
 import {
   logWorkspaceAudit,
   makeSafeId,
@@ -26,15 +29,6 @@ import {
 } from '../../lib/firestoreService.ts';
 import { canSendMessages } from '../../shared/constants.ts';
 import type { Conversation, InternalNote, Message, MessageType } from '../../shared/types.ts';
-
-function formatCountdown(expiresAt?: string): { active: boolean; label: string } {
-  if (!expiresAt) return { active: false, label: 'Window closed — template required' };
-  const ms = Date.parse(expiresAt) - Date.now();
-  if (Number.isNaN(ms) || ms <= 0) return { active: false, label: '24h window expired — template required' };
-  const hours = Math.floor(ms / (1000 * 60 * 60));
-  const mins = Math.floor((ms % (1000 * 60 * 60)) / (1000 * 60));
-  return { active: true, label: `${hours}h ${mins}m remaining in 24h window` };
-}
 
 export function UnifiedInboxView() {
   const { activeWorkspace, activeRole, user, bundle, apiFetch, refreshBundle, isSuperAdmin } = useApp();
@@ -55,6 +49,12 @@ export function UnifiedInboxView() {
   const [showNewThread, setShowNewThread] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [windowNow, setWindowNow] = useState(() => Date.now());
+  const [liveConversationWindow, setLiveConversationWindow] = useState<{
+    conversationId: string;
+    lastInboundAt: unknown;
+    customerServiceWindowExpiresAt: unknown;
+  } | null>(null);
 
   const selectedConv =
     bundle.conversations.find((c) => c.id === selectedConvId) || bundle.conversations[0] || null;
@@ -73,14 +73,49 @@ export function UnifiedInboxView() {
     };
   }, [activeWorkspace?.id, selectedConv?.id]);
 
+  useEffect(() => {
+    if (!activeWorkspace || !selectedConv) {
+      setLiveConversationWindow(null);
+      return;
+    }
+    setLiveConversationWindow(null);
+    const conversationRef = doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id);
+    return onSnapshot(conversationRef, (snapshot) => {
+      if (!snapshot.exists()) {
+        setLiveConversationWindow(null);
+        return;
+      }
+      const data = snapshot.data();
+      setLiveConversationWindow({
+        conversationId: snapshot.id,
+        lastInboundAt: data.lastInboundAt,
+        customerServiceWindowExpiresAt: data.customerServiceWindowExpiresAt,
+      });
+    }, () => setLiveConversationWindow(null));
+  }, [activeWorkspace?.id, selectedConv?.id]);
+
+  useEffect(() => {
+    const refreshWindowClock = () => setWindowNow(Date.now());
+    const intervalId = window.setInterval(refreshWindowClock, 15_000);
+    document.addEventListener('visibilitychange', refreshWindowClock);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshWindowClock);
+    };
+  }, []);
+
   if (!activeWorkspace) return null;
 
   const canSend = canSendMessages(activeRole);
-  const whatsappInt = bundle.integrations.find((i) => i.provider === 'whatsapp' && i.status === 'connected');
+  const whatsappInt = selectWorkspaceWhatsAppIntegration(activeWorkspace, bundle.integrations);
   const contact = selectedConv
     ? bundle.contacts.find((c) => c.id === selectedConv.contactId)
     : undefined;
-  const windowState = formatCountdown(selectedConv?.customerServiceWindowExpiresAt);
+  const effectiveWindowData = selectedConv && liveConversationWindow?.conversationId === selectedConv.id
+    ? liveConversationWindow
+    : selectedConv;
+  const windowState = formatCustomerServiceWindow(effectiveWindowData?.customerServiceWindowExpiresAt, windowNow);
+  const hasInboundTimestamp = Boolean(timestampToDate(effectiveWindowData?.lastInboundAt));
   const selectedTemplate = bundle.templates.find((item) => item.id === selectedTemplateId);
   const selectedTemplateParamCount = selectedTemplate
     ? (String(selectedTemplate.bodyText || '').match(/\{\{\d+\}\}/g) || []).length
@@ -167,7 +202,7 @@ export function UnifiedInboxView() {
     try {
       const tpl = bundle.templates.find((t) => t.id === selectedTemplateId);
       const msgType: MessageType = composerType;
-      const customerInitiatedReply = msgType === 'text' && windowState.active && Boolean(selectedConv.lastInboundAt) && contact?.optInStatus !== 'opted_out';
+      const customerInitiatedReply = msgType === 'text' && windowState.active && hasInboundTimestamp && contact?.optInStatus !== 'opted_out';
       if (!contact || (contact.optInStatus !== 'opted_in' && !customerInitiatedReply)) {
         throw new Error('Record the recipient’s WhatsApp permission in Contacts before sending, unless replying to a customer-initiated conversation within its 24-hour window.');
       }
@@ -199,7 +234,7 @@ export function UnifiedInboxView() {
           templateLanguage: tpl?.language,
           templateParams: msgType === 'template' ? templateParams : undefined,
           mediaUrl: msgType === 'image' ? mediaUrl.trim() : undefined,
-          customerServiceWindowExpiresAt: selectedConv.customerServiceWindowExpiresAt,
+          customerServiceWindowExpiresAt: windowState.expiresAt?.toISOString(),
         }),
       });
 
@@ -305,7 +340,7 @@ export function UnifiedInboxView() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="w-full min-w-0 max-w-full space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
@@ -369,9 +404,9 @@ export function UnifiedInboxView() {
         </div>
       )}
 
-      <div className="grid lg:grid-cols-12 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden min-h-[600px]">
+      <div className="grid w-full min-w-0 max-w-full grid-cols-1 lg:grid-cols-12 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden min-h-[600px]">
         {/* Conversation List */}
-        <div className="lg:col-span-3 border-r border-slate-200 dark:border-slate-800 flex flex-col">
+        <div className="min-w-0 flex max-h-[300px] flex-col border-b border-slate-200 dark:border-slate-800 lg:col-span-3 lg:max-h-none lg:border-b-0 lg:border-r">
           <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
             <input
               type="search"
@@ -398,7 +433,7 @@ export function UnifiedInboxView() {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+          <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
             {filteredConversations.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
                 No conversations match your filter.
@@ -409,7 +444,7 @@ export function UnifiedInboxView() {
                   key={conv.id}
                   type="button"
                   onClick={() => setSelectedConvId(conv.id)}
-                  className={`w-full text-left p-3.5 transition-colors ${
+                  className={`w-full min-w-0 text-left p-3.5 transition-colors ${
                     selectedConv?.id === conv.id
                       ? 'bg-lime-100/70 dark:bg-lime-950/35'
                       : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
@@ -425,10 +460,10 @@ export function UnifiedInboxView() {
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  <div className="mt-0.5 break-all text-[11px] font-mono text-slate-500">
                     WhatsApp · {conv.contactPhone}
                   </div>
-                  <div className="text-xs text-slate-600 dark:text-slate-400 truncate mt-1">
+                  <div className="mt-1 break-words text-xs text-slate-600 dark:text-slate-400 [overflow-wrap:anywhere]">
                     {conv.lastMessagePreview || 'No messages yet'}
                   </div>
                 </button>
@@ -438,7 +473,7 @@ export function UnifiedInboxView() {
         </div>
 
         {/* Message Thread & Composer */}
-        <div className="lg:col-span-6 flex flex-col border-r border-slate-200 dark:border-slate-800">
+        <div className="min-w-0 flex flex-col border-b border-slate-200 dark:border-slate-800 lg:col-span-6 lg:border-b-0 lg:border-r">
           {!selectedConv ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2 text-slate-500">
               <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -450,9 +485,9 @@ export function UnifiedInboxView() {
             </div>
           ) : (
             <>
-              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800 sm:px-5">
+                <div className="min-w-0 max-w-full">
+                  <div className="break-words text-sm font-semibold text-slate-900 dark:text-slate-100 [overflow-wrap:anywhere]">
                     {selectedConv.contactName} · <span className="font-mono text-xs">{selectedConv.contactPhone}</span>
                   </div>
                   <div
@@ -465,6 +500,11 @@ export function UnifiedInboxView() {
                     <Clock className="w-3.5 h-3.5" />
                     {windowState.label}
                   </div>
+                  {windowState.expiryLabel && (
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      {windowState.expiryLabel}
+                    </div>
+                  )}
                 </div>
 
                 {canSend && isSuperAdmin && activeWorkspace.isReviewWorkspace && (
@@ -479,7 +519,7 @@ export function UnifiedInboxView() {
                 )}
               </div>
 
-              <div className="flex-1 p-5 overflow-y-auto space-y-3 bg-stone-50/50 dark:bg-zinc-950/40 max-h-[420px]">
+              <div className="min-w-0 max-h-[420px] flex-1 space-y-3 overflow-y-auto bg-stone-50/50 p-4 dark:bg-zinc-950/40 sm:p-5">
                 {messages.length === 0 ? (
                   <div className="text-center text-xs text-slate-500 py-10">
                     No messages yet. Incoming customer messages open a 24-hour reply window. You can also send an approved Meta template.
@@ -491,7 +531,7 @@ export function UnifiedInboxView() {
                       className={`flex flex-col ${m.direction === 'outbound' ? 'items-end' : 'items-start'}`}
                     >
                       <div
-                        className={`max-w-[80%] rounded-xl px-4 py-2.5 text-sm ${
+                        className={`min-w-0 max-w-[90%] break-words rounded-xl px-4 py-2.5 text-sm [overflow-wrap:anywhere] sm:max-w-[80%] ${
                           m.direction === 'outbound'
                             ? 'bg-lime-300 text-slate-950 dark:bg-lime-400 dark:text-slate-950'
                             : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100'
@@ -505,7 +545,7 @@ export function UnifiedInboxView() {
                             Download {m.type} attachment
                           </button>
                         )}
-                        <p className="whitespace-pre-wrap">{m.text}</p>
+                        <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.text}</p>
                       </div>
                       <div className="text-[11px] font-mono text-slate-500 mt-1">
                         {m.type} · {m.status} {m.isSimulated ? '· SIMULATED' : ''}
@@ -516,8 +556,8 @@ export function UnifiedInboxView() {
               </div>
 
               {/* Composer */}
-              <form onSubmit={handleSendMessage} className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-                <div className="flex items-center gap-2">
+              <form onSubmit={handleSendMessage} className="min-w-0 space-y-3 border-t border-slate-200 p-3 dark:border-slate-800 sm:p-4">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setComposerType('text')}
@@ -549,7 +589,7 @@ export function UnifiedInboxView() {
 
                 {!windowState.active && composerType !== 'template' && (
                   <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
-                    The 24-hour customer service window is closed. Switch to Template mode to send an approved business-initiated message, or simulate an inbound customer reply.
+                    The 24-hour customer service window is closed. Choose an approved Meta template to send a business-initiated message, or simulate an inbound customer reply in the internal test workspace.
                   </div>
                 )}
 
@@ -594,7 +634,7 @@ export function UnifiedInboxView() {
                         className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       />
                     )}
-                    <div className="flex gap-2">
+                    <div className="flex min-w-0 gap-2">
                       <input
                         type="text"
                         required={composerType === 'text'}
@@ -602,7 +642,7 @@ export function UnifiedInboxView() {
                         value={textInput}
                         onChange={(e) => setTextInput(e.target.value)}
                         placeholder="Type a WhatsApp reply..."
-                        className="flex-1 px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-50"
+                        className="min-w-0 flex-1 px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-50"
                       />
                       <button
                         type="submit"
@@ -632,7 +672,7 @@ export function UnifiedInboxView() {
         </div>
 
         {/* Contact Details, Assignment & Internal Notes */}
-        <div className="lg:col-span-3 p-4 space-y-5 bg-slate-50/40 dark:bg-slate-950/30">
+        <div className="min-w-0 p-4 space-y-5 bg-slate-50/40 dark:bg-slate-950/30 lg:col-span-3">
           {selectedConv ? (
             <>
               <div className="space-y-2">

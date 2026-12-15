@@ -29,17 +29,20 @@ import {
 import { runRetentionSweep } from './retention.js';
 import { accountDeletionMayProceed, hasRecentAuthTime, workspaceDeletionAuthorized } from './deletion.js';
 import { consumeApiQuota, rateLimitsForPlan } from './rateLimit.js';
-import { metaGraphRequest, normalizeMetaTemplate, validateTemplateDraft, type MetaTemplate } from './metaTemplates.js';
+import { metaGraphRequest, normalizeMetaTemplate, sanitizeTemplateProviderText, templateStatusFromProvider, validateTemplateDraft, type MetaTemplate } from './metaTemplates.js';
+import { planTemplateReconciliation, type ExistingTemplateRecord, type ProviderTemplateIdentity } from './templateReconciliation.js';
 import { messageTypeForMime, validateWhatsAppMedia } from './metaMedia.js';
 import { createSignupState, exchangeEmbeddedSignupCode, hashSignupState, signupStateIsUsable, validateSignupIdentifiers } from './metaJsSignup.js';
 import { hasCurrentWhatsAppConsent } from './consent.js';
-import { extractGrantedPermissions, maskE164, normalizeE164, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from './metaInternalTest.js';
+import { extractGrantedPermissions, INTERNAL_META_TEST_CONFIG_PATH, INTERNAL_META_TEST_INTEGRATION_ID, internalMetaConfigMatchesDocuments, internalMetaTestDocumentPaths, isCanonicalInternalMetaTestAsset, maskE164, normalizeE164, resolveInternalMetaWebhookTarget, resolveVerifiedInternalMetaBinding, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from './metaInternalTest.js';
+import { CANONICAL_META_REVIEW_WORKSPACE_ID, isCanonicalMetaReviewWorkspace, isEligibleExistingAuthUser, isMetaReviewMemberRole, metaReviewMembershipAuditAction, parseMetaReviewMemberIdentifier } from './metaReviewMembership.js';
+import { encodeMetaWebhookTaskBody, findMetaContactByPhone, findMetaConversation, isCustomerServiceWindowActive, META_WEBHOOK_TASK_QUEUE_NAME, metaPhoneLookupVariants, metaWebhookCorrelationId, nextCustomerServiceWindow, normalizeMetaPhone, parseMetaMessageTimestamp, timestampToMillis } from './metaMessageRouting.js';
+export { syncBakayiseIdentityClaims } from './bakayiseIdentity.js';
 
 initializeApp();
 const db = getFirestore();
 const tasksClient = new CloudTasksClient();
 const KONNECTOR_SECRETS = defineSecret('KONNECTOR_SECRETS');
-const INTERNAL_META_TEST_CONFIG_PATH = 'meta_internal_test_configs/current';
 const PLATFORM_ADMIN_EMAILS = new Set([
   'developer.obie@gmail.com',
   'bakayise.developers@gmail.com',
@@ -188,12 +191,175 @@ app.post('/api/admin/meta-test/workspace', async (req, res) => {
   return res.json({ workspace: { id: workspaceId, name: workspaceName, isReviewWorkspace: true } });
 });
 
+async function readCanonicalMetaReviewWorkspace() {
+  const snapshot = await db.doc(`workspaces/${CANONICAL_META_REVIEW_WORKSPACE_ID}`).get();
+  if (!snapshot.exists || !isCanonicalMetaReviewWorkspace(snapshot.id, snapshot.data() || {})) return null;
+  return snapshot;
+}
+
+app.get('/api/admin/meta-review/workspace-members', async (req, res) => {
+  if (!await requirePlatformAdmin(req, res)) return;
+  const workspace = await readCanonicalMetaReviewWorkspace();
+  if (!workspace) {
+    return res.status(404).json({ error: { code: 'META_REVIEW_WORKSPACE_UNAVAILABLE', message: 'The canonical Meta Review workspace is missing or inactive.' } });
+  }
+  const memberSnapshot = await workspace.ref.collection('members').get();
+  const members = memberSnapshot.docs.map((document) => {
+    const member = document.data();
+    return {
+      uid: document.id,
+      email: typeof member.email === 'string' ? member.email : null,
+      displayName: typeof member.displayName === 'string' ? member.displayName : document.id,
+      role: typeof member.role === 'string' ? member.role : 'Viewer',
+      isOwner: workspace.get('ownerId') === document.id || member.role === 'Owner',
+      createdAt: member.createdAt?.toDate?.()?.toISOString?.() || null,
+      updatedAt: member.updatedAt?.toDate?.()?.toISOString?.() || null,
+    };
+  }).sort((left, right) => left.displayName.localeCompare(right.displayName));
+  return res.json({
+    workspace: { id: workspace.id, name: String(workspace.get('name') || 'Konnector Meta Review Test Workspace') },
+    ownerUid: String(workspace.get('ownerId') || ''),
+    members,
+  });
+});
+
+app.post('/api/admin/meta-review/workspace-members', async (req, res) => {
+  const actor = await requirePlatformAdmin(req, res);
+  if (!actor) return;
+  const identifier = parseMetaReviewMemberIdentifier(req.body?.identifier);
+  const role = req.body?.role;
+  if (!identifier || !isMetaReviewMemberRole(role)) {
+    return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Enter a valid email or Firebase UID and choose a workspace role other than Owner.' } });
+  }
+
+  let target;
+  try {
+    target = identifier.kind === 'email'
+      ? await getAuth().getUserByEmail(identifier.value)
+      : await getAuth().getUser(identifier.value);
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'auth/user-not-found') {
+      return res.status(404).json({ error: { code: 'AUTH_USER_NOT_FOUND', message: 'No existing Konnector Firebase Authentication account matches that email or UID.' } });
+    }
+    return res.status(503).json({ error: { code: 'AUTH_USER_LOOKUP_FAILED', message: 'Konnector could not verify the selected Firebase Authentication account. Try again.' } });
+  }
+  if (!isEligibleExistingAuthUser(target)) {
+    return res.status(409).json({ error: { code: 'AUTH_USER_NOT_VERIFIED', message: 'The existing Konnector account must have a verified email and be enabled before workspace access can be granted.' } });
+  }
+
+  const workspaceRef = db.doc(`workspaces/${CANONICAL_META_REVIEW_WORKSPACE_ID}`);
+  const memberRef = workspaceRef.collection('members').doc(target.uid);
+  const auditRef = workspaceRef.collection('audit_logs').doc(crypto.randomUUID());
+  try {
+    const result = await db.runTransaction(async (transaction) => {
+      const [workspace, existingMember] = await Promise.all([transaction.get(workspaceRef), transaction.get(memberRef)]);
+      if (!workspace.exists || !isCanonicalMetaReviewWorkspace(workspace.id, workspace.data() || {})) throw new Error('META_REVIEW_WORKSPACE_UNAVAILABLE');
+      const existingData = existingMember.data() || {};
+      if (workspace.get('ownerId') === target.uid || existingData.role === 'Owner') throw new Error('META_REVIEW_OWNER_PROTECTED');
+      if (existingMember.exists && (existingData.uid !== target.uid || existingData.workspaceId !== workspace.id)) throw new Error('META_REVIEW_MEMBER_RECORD_CONFLICT');
+
+      const previousRole = existingMember.exists ? existingData.role : undefined;
+      const action = metaReviewMembershipAuditAction(previousRole, role);
+      if (action === 'unchanged') return { action, member: { uid: target.uid, workspaceId: workspace.id, displayName: target.displayName || target.email, email: target.email, role } };
+
+      const timestamp = FieldValue.serverTimestamp();
+      const memberValue = {
+        uid: target.uid,
+        workspaceId: workspace.id,
+        displayName: String(target.displayName || target.email).slice(0, 120),
+        email: target.email,
+        role,
+        updatedAt: timestamp,
+      };
+      if (existingMember.exists) transaction.update(memberRef, memberValue);
+      else transaction.create(memberRef, { ...memberValue, createdAt: timestamp });
+      transaction.create(auditRef, {
+        id: auditRef.id,
+        workspaceId: workspace.id,
+        actorUid: actor.uid,
+        actorName: String(actor.name || actor.email || 'Platform Administrator').slice(0, 120),
+        action,
+        resourceType: 'workspace_member',
+        resourceId: target.uid,
+        summary: action === 'workspace.member.granted'
+          ? `Granted ${role} workspace access to Firebase user ${target.uid}.`
+          : `Changed workspace role for Firebase user ${target.uid} from ${String(previousRole)} to ${role}.`,
+        createdAt: timestamp,
+      });
+      return { action, member: { uid: target.uid, workspaceId: workspace.id, displayName: memberValue.displayName, email: target.email, role } };
+    });
+    return res.json({ ...result, workspaceId: CANONICAL_META_REVIEW_WORKSPACE_ID });
+  } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'META_REVIEW_WORKSPACE_UNAVAILABLE') return res.status(404).json({ error: { code, message: 'The canonical Meta Review workspace is missing or inactive.' } });
+    if (code === 'META_REVIEW_OWNER_PROTECTED') return res.status(409).json({ error: { code, message: 'The workspace owner cannot be changed through member access management.' } });
+    if (code === 'META_REVIEW_MEMBER_RECORD_CONFLICT') return res.status(409).json({ error: { code, message: 'The existing membership record is inconsistent and was not changed.' } });
+    logger.error('Meta Review workspace membership grant failed', { actorUid: actor.uid, targetUid: target.uid });
+    return res.status(500).json({ error: { code: 'MEMBERSHIP_UPDATE_FAILED', message: 'Workspace access could not be updated. No other workspace data was changed.' } });
+  }
+});
+
+app.post('/api/admin/meta-review/workspace-members/revoke', async (req, res) => {
+  const actor = await requirePlatformAdmin(req, res);
+  if (!actor) return;
+  const identifier = parseMetaReviewMemberIdentifier(req.body?.uid);
+  if (!identifier || identifier.kind !== 'uid') {
+    return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'A valid Firebase UID is required to revoke workspace access.' } });
+  }
+
+  const workspaceRef = db.doc(`workspaces/${CANONICAL_META_REVIEW_WORKSPACE_ID}`);
+  const memberRef = workspaceRef.collection('members').doc(identifier.value);
+  const auditRef = workspaceRef.collection('audit_logs').doc(crypto.randomUUID());
+  try {
+    await db.runTransaction(async (transaction) => {
+      const [workspace, member] = await Promise.all([transaction.get(workspaceRef), transaction.get(memberRef)]);
+      if (!workspace.exists || !isCanonicalMetaReviewWorkspace(workspace.id, workspace.data() || {})) throw new Error('META_REVIEW_WORKSPACE_UNAVAILABLE');
+      if (!member.exists) throw new Error('META_REVIEW_MEMBER_NOT_FOUND');
+      if (workspace.get('ownerId') === identifier.value || member.get('role') === 'Owner') throw new Error('META_REVIEW_OWNER_PROTECTED');
+      if (member.get('uid') !== identifier.value || member.get('workspaceId') !== workspace.id) throw new Error('META_REVIEW_MEMBER_RECORD_CONFLICT');
+      transaction.delete(memberRef);
+      transaction.create(auditRef, {
+        id: auditRef.id,
+        workspaceId: workspace.id,
+        actorUid: actor.uid,
+        actorName: String(actor.name || actor.email || 'Platform Administrator').slice(0, 120),
+        action: 'workspace.member.revoked',
+        resourceType: 'workspace_member',
+        resourceId: identifier.value,
+        summary: `Revoked workspace access for Firebase user ${identifier.value}.`,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    });
+    return res.json({ revoked: true, uid: identifier.value, workspaceId: CANONICAL_META_REVIEW_WORKSPACE_ID });
+  } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'META_REVIEW_WORKSPACE_UNAVAILABLE') return res.status(404).json({ error: { code, message: 'The canonical Meta Review workspace is missing or inactive.' } });
+    if (code === 'META_REVIEW_MEMBER_NOT_FOUND') return res.status(404).json({ error: { code, message: 'That user is not a member of the canonical Meta Review workspace.' } });
+    if (code === 'META_REVIEW_OWNER_PROTECTED') return res.status(409).json({ error: { code, message: 'The workspace owner cannot be revoked through member access management.' } });
+    if (code === 'META_REVIEW_MEMBER_RECORD_CONFLICT') return res.status(409).json({ error: { code, message: 'The existing membership record is inconsistent and was not changed.' } });
+    logger.error('Meta Review workspace membership revocation failed', { actorUid: actor.uid, targetUid: identifier.value });
+    return res.status(500).json({ error: { code: 'MEMBERSHIP_UPDATE_FAILED', message: 'Workspace access could not be revoked. No other workspace data was changed.' } });
+  }
+});
+
 async function verifyInternalMetaTestAsset(wabaId: string, phoneNumberId: string, accessToken: string, graphVersion: string) {
-  const waba = await metaGraphRequest<{ id?: string; name?: string }>(
-    `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}?fields=id,name`, accessToken,
-  );
+  let waba: { id?: string; name?: string };
+  try {
+    waba = await metaGraphRequest<{ id?: string; name?: string }>(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}?fields=id,name`, accessToken,
+    );
+  } catch (error) {
+    if (error && typeof error === 'object') Object.assign(error, { metaStage: 'waba_lookup' });
+    throw error;
+  }
   const phoneNumbers = await discoverCustomerPhoneNumbers(graphVersion, wabaId, accessToken);
-  const phoneDetails = validateInternalMetaAssetMembership(wabaId, phoneNumberId, waba.id, phoneNumbers);
+  let phoneDetails: ReturnType<typeof validateInternalMetaAssetMembership>;
+  try {
+    phoneDetails = validateInternalMetaAssetMembership(wabaId, phoneNumberId, waba.id, phoneNumbers);
+  } catch (error) {
+    if (error && typeof error === 'object') Object.assign(error, { metaStage: 'membership_check' });
+    throw error;
+  }
   const phone = phoneNumbers.find((item) => item.id === phoneNumberId)!;
   return {
     wabaName: typeof waba.name === 'string' ? waba.name : '',
@@ -202,11 +368,52 @@ async function verifyInternalMetaTestAsset(wabaId: string, phoneNumberId: string
   };
 }
 
+async function verifyInternalMetaPermissions(accessToken: string, graphVersion: string): Promise<string[]> {
+  let permissionResult: { data?: unknown[] };
+  try {
+    permissionResult = await metaGraphRequest<{ data?: unknown[] }>(
+      `https://graph.facebook.com/${graphVersion}/me/permissions`, accessToken,
+    );
+  } catch (error) {
+    if (error && typeof error === 'object') Object.assign(error, { metaStage: 'permissions_check' });
+    throw error;
+  }
+  const granted = extractGrantedPermissions(permissionResult);
+  const required = ['whatsapp_business_management', 'whatsapp_business_messaging'];
+  const missing = required.filter((permission) => !granted.includes(permission));
+  if (missing.length) {
+    throw Object.assign(new Error(`The Meta token is missing required permissions: ${missing.join(', ')}.`), {
+      status: 403, metaCode: 'MISSING_WHATSAPP_PERMISSION', metaStage: 'permissions_check',
+    });
+  }
+  return granted;
+}
+
+function formatMetaDiagnostic(safe: ReturnType<typeof sanitizeMetaError>): string {
+  const identifiers = [safe.httpStatus ? `HTTP ${safe.httpStatus}` : '', safe.metaCode ? `Meta code ${safe.metaCode}` : '', safe.metaSubcode ? `subcode ${safe.metaSubcode}` : '']
+    .filter(Boolean).join(' · ');
+  return `${safe.category.replaceAll('_', ' ')}${identifiers ? ` (${identifiers})` : ''}: ${safe.message}`;
+}
+
 app.get('/api/admin/meta-test/diagnostics', async (req, res) => {
-  if (!await requirePlatformAdmin(req, res)) return;
+  const adminUser = await requirePlatformAdmin(req, res);
+  if (!adminUser) return;
   const resources = await loadInternalMetaTestResources();
+  const workspaceMembership = resources
+    ? await ensureInternalReviewWorkspaceMembership(adminUser, resources.workspaceId)
+    : null;
   const privateData = resources?.credentialsSnapshot.data() || {};
   const config = resources?.config || {};
+  const integrationData = resources?.integrationSnapshot.data() || {};
+  const workspaceSnapshot = resources ? await db.doc(`workspaces/${resources.workspaceId}`).get() : null;
+  const verifiedBinding = resources && workspaceSnapshot?.exists
+    ? resolveVerifiedInternalMetaBinding(config, { id: workspaceSnapshot.id, ...workspaceSnapshot.data() }, integrationData, privateData)
+    : { connected: false as const, reason: 'configuration_missing' as const };
+  let workspaceMetaTemplateCount: number | null = null;
+  if (resources && typeof config.wabaId === 'string') {
+    const workspaceTemplates = await db.collection(internalMetaTestDocumentPaths(resources.workspaceId, resources.integrationId).templates).where('source', '==', 'meta').get();
+    workspaceMetaTemplateCount = workspaceTemplates.docs.filter((template) => template.get('wabaId') === config.wabaId).length;
+  }
   const platformTestToken = await getRuntimeSecret('META_SYSTEM_USER_TOKEN');
   const recipients = Array.isArray(privateData.allowedTestRecipients)
     ? privateData.allowedTestRecipients.filter((item): item is string => typeof item === 'string')
@@ -217,23 +424,47 @@ app.get('/api/admin/meta-test/diagnostics', async (req, res) => {
   const savedAssetMatchesConfigured = (!process.env.META_WABA_ID || config.wabaId === process.env.META_WABA_ID) &&
     (!process.env.META_PHONE_NUMBER_ID || config.phoneNumberId === process.env.META_PHONE_NUMBER_ID);
   let verifiedAsset: Awaited<ReturnType<typeof verifyInternalMetaTestAsset>> | null = null;
+  let assetValidationError: ReturnType<typeof sanitizeMetaError> | null = null;
+  let permissionValidationStatus = platformTestToken ? 'unverified' : 'credential_unavailable';
+  let liveGrantedPermissions: string[] = [];
   let assetValidationStatus = wabaId && phoneNumberId ? (platformTestToken ? 'unverified' : 'credential_unavailable') : 'not_configured';
   if (wabaId && phoneNumberId && platformTestToken) {
     try {
+      liveGrantedPermissions = await verifyInternalMetaPermissions(platformTestToken, graphApiVersion);
+      permissionValidationStatus = 'verified';
       verifiedAsset = await verifyInternalMetaTestAsset(wabaId, phoneNumberId, platformTestToken, graphApiVersion);
       assetValidationStatus = 'verified';
-    } catch {
-      assetValidationStatus = 'unverified';
+    } catch (error) {
+      assetValidationError = sanitizeMetaError(error, [platformTestToken]);
+      assetValidationStatus = assetValidationError.category;
+      if (assetValidationError.stage === 'permissions_check') permissionValidationStatus = assetValidationError.category;
     }
   }
   return res.json({
     configured: Boolean(resources?.integrationSnapshot.exists && privateData.internalTestAccount === true),
+    canonicalWorkspaceId: resources?.workspaceId || null,
+    integrationDocumentPath: resources ? internalMetaTestDocumentPaths(resources.workspaceId, resources.integrationId).integration : null,
+    privateCredentialDocumentPath: resources ? internalMetaTestDocumentPaths(resources.workspaceId, resources.integrationId).privateCredentials : null,
+    templateCollectionPath: resources ? internalMetaTestDocumentPaths(resources.workspaceId, resources.integrationId).templates : null,
+    integrationWorkspaceId: typeof integrationData.workspaceId === 'string' ? integrationData.workspaceId : null,
+    integrationStatus: typeof integrationData.status === 'string' ? integrationData.status : 'missing',
+    integrationHealthStatus: typeof integrationData.healthStatus === 'string' ? integrationData.healthStatus : 'unknown',
+    integrationWabaId: typeof integrationData.wabaId === 'string' ? integrationData.wabaId : null,
+    integrationPhoneNumberId: typeof integrationData.phoneNumberId === 'string' ? integrationData.phoneNumberId : null,
+    integrationAssetValidationStatus: typeof integrationData.assetValidationStatus === 'string' ? integrationData.assetValidationStatus : 'missing',
+    integrationBindingStatus: verifiedBinding.connected ? 'verified' : verifiedBinding.reason,
+    internalIntegrationPathsMatchConfig: verifiedBinding.connected,
     credentialConfigured: resources ? privateData.usesPlatformTestCredential === true && Boolean(platformTestToken) : Boolean(platformTestToken),
     credentialSource: privateData.usesPlatformTestCredential === true || (!resources && platformTestToken) ? 'Firebase Secret Manager platform system-user token' : null,
     appIdConfigured: /^\d{5,32}$/.test(process.env.META_APP_ID || ''),
     graphApiVersion,
+    permissionValidationStatus,
+    liveGrantedPermissions,
     onboardingEnabled: false,
     workspaceId: resources?.workspaceId || null,
+    workspaceName: workspaceMembership?.name || null,
+    workspaceRole: workspaceMembership?.role || null,
+    workspaceMembershipStatus: workspaceMembership ? 'ready' : resources ? 'missing' : 'not_configured',
     integrationId: resources?.integrationId || null,
     wabaId: wabaId || null,
     wabaName: verifiedAsset?.wabaName || (savedAssetMatchesConfigured ? config.wabaName : null) || null,
@@ -242,9 +473,10 @@ app.get('/api/admin/meta-test/diagnostics', async (req, res) => {
     testPhoneNumber: verifiedAsset?.verifiedPhoneNumber || process.env.META_TEST_PHONE_NUMBER || (savedAssetMatchesConfigured ? config.testPhoneNumber : null) || null,
     verifiedPhoneName: verifiedAsset?.verifiedPhoneName || null,
     assetValidationStatus,
+    assetValidationError,
     authorizedRecipients: recipients.map(maskE164),
     authorizedRecipientsForForm: recipients,
-    connectionStatus: config.connectionStatus || resources?.integrationSnapshot.get('status') || 'unconfigured',
+    connectionStatus: verifiedBinding.connected ? 'verified' : (typeof config.connectionStatus === 'string' ? config.connectionStatus : 'unconfigured'),
     grantedPermissions: Array.isArray(config.grantedPermissions) ? config.grantedPermissions : [],
     wabaSubscriptionStatus: config.wabaSubscriptionStatus || 'unknown',
     lastConnectionCheckAt: config.lastConnectionCheckAt || null,
@@ -255,6 +487,7 @@ app.get('/api/admin/meta-test/diagnostics', async (req, res) => {
     templateSyncStatus: config.templateSyncStatus || 'not_synced',
     templateSyncAt: config.templateSyncAt || null,
     templateCount: Number(config.templateCount || 0),
+    workspaceMetaTemplateCount,
     recentMetaErrors: Array.isArray(config.recentMetaErrors) ? config.recentMetaErrors : [],
   });
 });
@@ -285,11 +518,12 @@ app.post('/api/admin/meta-test/config', async (req, res) => {
   const graphApiVersion = input.graphApiVersion || process.env.META_GRAPH_API_VERSION || 'v22.0';
   let verifiedAsset: Awaited<ReturnType<typeof verifyInternalMetaTestAsset>>;
   try {
+    await verifyInternalMetaPermissions(accessToken, graphApiVersion);
     verifiedAsset = await verifyInternalMetaTestAsset(input.wabaId, input.phoneNumberId, accessToken, graphApiVersion);
   } catch (error) {
-    const safe = sanitizeMetaError(error);
-    logger.warn('Internal Meta test asset validation failed', { httpStatus: safe.httpStatus, metaCode: safe.metaCode });
-    return res.status(422).json({ error: { code: 'TEST_ASSET_VALIDATION_FAILED', message: 'Meta could not confirm that this phone number belongs to the configured test WABA. Check the asset IDs and server-side token permissions.' } });
+    const safe = sanitizeMetaError(error, [accessToken]);
+    logger.warn('Internal Meta test asset validation failed', { category: safe.category, stage: safe.stage, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    return res.status(422).json({ error: { code: 'TEST_ASSET_VALIDATION_FAILED', message: `Meta test configuration validation failed. ${formatMetaDiagnostic(safe)}`, diagnostic: safe } });
   }
   if (normalizeE164(input.testPhoneNumber) !== verifiedAsset.verifiedPhoneNumber) {
     return res.status(422).json({ error: { code: 'TEST_SENDER_NUMBER_MISMATCH', message: 'The sender number must match the verified number returned for this Meta phone number ID.' } });
@@ -299,14 +533,15 @@ app.post('/api/admin/meta-test/config', async (req, res) => {
   let workspace;
   try { workspace = await ensureInternalReviewWorkspace(user); }
   catch { return res.status(409).json({ error: { code: 'REVIEW_WORKSPACE_CONFLICT', message: 'The internal review workspace could not be prepared safely.' } }); }
-  const configRef = db.doc(INTERNAL_META_TEST_CONFIG_PATH);
+  const paths = internalMetaTestDocumentPaths(workspace.id, INTERNAL_META_TEST_INTEGRATION_ID);
+  const configRef = db.doc(paths.config);
   const currentConfig = await configRef.get();
   if (currentConfig.exists && currentConfig.get('workspaceId') !== workspaceId) {
     return res.status(409).json({ error: { code: 'INTERNAL_TEST_OWNER_MISMATCH', message: 'This internal Meta test account is already assigned to its existing review workspace.' } });
   }
-  const integrationId = 'internal_meta_test';
-  const integrationRef = db.doc(`workspaces/${workspace.id}/integrations/${integrationId}`);
-  const privateRef = db.doc(privateCredentialDocumentPath(workspace.id, integrationId));
+  const integrationId = INTERNAL_META_TEST_INTEGRATION_ID;
+  const integrationRef = db.doc(paths.integration);
+  const privateRef = db.doc(paths.privateCredentials);
   const existingPrivate = await privateRef.get();
   const timestamp = FieldValue.serverTimestamp();
   const batch = db.batch();
@@ -325,6 +560,9 @@ app.post('/api/admin/meta-test/config', async (req, res) => {
     graphApiVersion,
     hasStoredCredentials: true,
     healthStatus: 'unconfigured',
+    internalTestAccount: true,
+    assetValidationStatus: 'verified',
+    assetValidatedAt: timestamp,
     createdBy: user.uid,
     createdAt: existingPrivate.exists ? (await integrationRef.get()).get('createdAt') || timestamp : timestamp,
     updatedAt: timestamp,
@@ -366,24 +604,23 @@ app.post('/api/admin/meta-test/connection', async (req, res) => {
   if (!resources || !resources.integrationSnapshot.exists || privateData.internalTestAccount !== true || privateData.usesPlatformTestCredential !== true) {
     return res.status(409).json({ error: { code: 'TEST_ACCOUNT_NOT_CONFIGURED', message: 'Configure the internal Meta test account first.' } });
   }
-  const accessToken = await getIntegrationToken(resources.workspaceId, resources.integrationId, resources.integrationSnapshot.data() || {});
+  const accessToken = await getInternalMetaTokenForValidation(resources);
   if (!accessToken) return res.status(503).json({ error: { code: 'CREDENTIALS_UNAVAILABLE', message: 'The platform test credential cannot be accessed.' } });
   const config = resources.config;
   const integration = resources.integrationSnapshot.data() || {};
+  const credentials = resources.credentialsSnapshot.data() || {};
+  if (!internalMetaConfigMatchesDocuments(config, integration, credentials)) {
+    return res.status(409).json({ error: { code: 'INTERNAL_TEST_BINDING_MISMATCH', message: 'The configured WABA, phone number, workspace integration, and server-side test credential do not match.' } });
+  }
   const graphVersion = String(config.graphApiVersion || integration.graphApiVersion || process.env.META_GRAPH_API_VERSION || 'v22.0');
   try {
+    const grantedPermissions = await verifyInternalMetaPermissions(accessToken, graphVersion);
     const verifiedAsset = await verifyInternalMetaTestAsset(String(config.wabaId), String(config.phoneNumberId), accessToken, graphVersion);
     if (verifiedAsset.verifiedPhoneNumber !== config.testPhoneNumber) {
       throw Object.assign(new Error('Phone number display mismatch'), { status: 400, metaCode: 'TEST_PHONE_NUMBER_MISMATCH' });
     }
 
-    let grantedPermissions: string[] = [];
-    let permissionsStatus = 'unavailable';
-    try {
-      const permissionResult = await metaGraphRequest<{ data?: unknown[] }>(`https://graph.facebook.com/${graphVersion}/me/permissions`, accessToken);
-      grantedPermissions = extractGrantedPermissions(permissionResult);
-      permissionsStatus = 'verified';
-    } catch (error) { await recordInternalMetaError('permissions_check', error); }
+    const permissionsStatus = 'verified';
 
     let wabaSubscriptionStatus = 'not_confirmed';
     const appId = process.env.META_APP_ID || '';
@@ -405,7 +642,7 @@ app.post('/api/admin/meta-test/connection', async (req, res) => {
       }
     } catch (error) {
       wabaSubscriptionStatus = 'failed';
-      await recordInternalMetaError('webhook_subscription_check', error);
+      await recordInternalMetaError('webhook_subscription_check', error, [accessToken]);
     }
 
     const updatedAt = FieldValue.serverTimestamp();
@@ -418,6 +655,7 @@ app.post('/api/admin/meta-test/connection', async (req, res) => {
       }, { merge: true }),
       resources.integrationSnapshot.ref.update({
         status: 'connected', healthStatus: 'healthy', displayPhoneNumber: verifiedAsset.verifiedPhoneNumber,
+        internalTestAccount: true, assetValidationStatus: 'verified', assetValidatedAt: updatedAt,
         updatedAt,
       }),
     ]);
@@ -432,10 +670,10 @@ app.post('/api/admin/meta-test/connection', async (req, res) => {
       wabaSubscriptionStatus,
     });
   } catch (error) {
-    await recordInternalMetaError('connection_test', error);
+    const safe = await recordInternalMetaError('connection_test', error, [accessToken]);
     await resources.configRef.set({ connectionStatus: 'failed', lastConnectionCheckAt: new Date().toISOString(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    await resources.integrationSnapshot.ref.update({ status: 'action_required', healthStatus: 'degraded', updatedAt: FieldValue.serverTimestamp() }).catch(() => undefined);
-    return res.status(502).json({ error: { code: 'META_CONNECTION_FAILED', message: 'Meta did not verify the configured test WABA and phone number. Review sanitized diagnostics and the supplied test identifiers.' } });
+    await resources.integrationSnapshot.ref.update({ status: 'action_required', healthStatus: 'degraded', assetValidationStatus: 'failed', assetValidatedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }).catch(() => undefined);
+    return res.status(502).json({ error: { code: 'META_CONNECTION_FAILED', message: `Meta connection check failed. ${formatMetaDiagnostic(safe)}`, diagnostic: safe } });
   }
 });
 
@@ -446,6 +684,13 @@ app.post('/api/admin/meta-test/templates/sync', async (req, res) => {
   const privateData = resources?.credentialsSnapshot.data() || {};
   if (!resources || !resources.integrationSnapshot.exists || privateData.internalTestAccount !== true || privateData.usesPlatformTestCredential !== true) {
     return res.status(409).json({ error: { code: 'TEST_ACCOUNT_NOT_CONFIGURED', message: 'Configure and verify the internal Meta test account first.' } });
+  }
+  const workspaceSnapshot = await db.doc(`workspaces/${resources.workspaceId}`).get();
+  const binding = workspaceSnapshot.exists
+    ? resolveVerifiedInternalMetaBinding(resources.config, { id: workspaceSnapshot.id, ...workspaceSnapshot.data() }, resources.integrationSnapshot.data() || {}, privateData)
+    : { connected: false as const, reason: 'workspace_mismatch' as const };
+  if (!binding.connected) {
+    return res.status(409).json({ error: { code: 'INTERNAL_TEST_BINDING_NOT_VERIFIED', message: 'Template synchronization requires the verified integration in its canonical review workspace.' } });
   }
   const accessToken = await getIntegrationToken(resources.workspaceId, resources.integrationId, resources.integrationSnapshot.data() || {});
   if (!accessToken) return res.status(503).json({ error: { code: 'CREDENTIALS_UNAVAILABLE', message: 'The platform test credential cannot be accessed.' } });
@@ -459,18 +704,13 @@ app.post('/api/admin/meta-test/templates/sync', async (req, res) => {
       next = typeof result.paging?.next === 'string' && result.paging.next.startsWith('https://graph.facebook.com/') ? result.paging.next : null;
       if (page === 9 && next) throw Object.assign(new Error('Template pagination incomplete'), { status: 502, metaCode: 'TEMPLATE_PAGE_LIMIT' });
     }
-    const creatorUid = String(resources.config.configuredByUid || user.uid);
-    for (let offset = 0; offset < providerTemplates.length; offset += 400) {
-      const batch = db.batch();
-      for (const item of providerTemplates.slice(offset, offset + 400)) {
-        const template = normalizeMetaTemplate(item);
-        const id = `meta_${crypto.createHash('sha256').update(`${resources.config.wabaId}:${item.name}:${item.language}`).digest('hex').slice(0, 28)}`;
-        batch.set(db.doc(`workspaces/${resources.workspaceId}/templates/${id}`), {
-          ...template, id, workspaceId: resources.workspaceId, wabaId: resources.config.wabaId, createdBy: creatorUid, source: 'meta',
-          createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-      }
-      await batch.commit();
+    const templateCollectionPath = internalMetaTestDocumentPaths(resources.workspaceId, resources.integrationId).templates;
+    const existingSnapshot = await db.collection(templateCollectionPath).get();
+    const existingRecords = templateRecordsFromSnapshot(existingSnapshot);
+    const existingById = new Map(existingSnapshot.docs.map((document) => [document.id, document]));
+    const allowUnscopedDraft = await workspaceHasOnlyWaba(resources.workspaceId, String(resources.config.wabaId));
+    for (const item of providerTemplates) {
+      await reconcileProviderTemplate(resources.workspaceId, String(resources.config.wabaId), String(resources.config.configuredByUid || user.uid), item, existingRecords, existingById, allowUnscopedDraft);
     }
     await resources.configRef.set({
       templateSyncStatus: 'succeeded', templateSyncAt: new Date().toISOString(), templateCount: providerTemplates.length,
@@ -528,11 +768,34 @@ async function getIntegrationToken(workspaceId: string, integrationId: string, i
   if (!privateSnap.exists || privateSnap.get('wabaId') !== integration.wabaId ||
       privateSnap.get('phoneNumberId') !== integration.phoneNumberId) return '';
   if (privateSnap.get('internalTestAccount') === true && privateSnap.get('usesPlatformTestCredential') === true) {
+    const configSnapshot = await db.doc(INTERNAL_META_TEST_CONFIG_PATH).get();
+    if (!configSnapshot.exists || !isCanonicalInternalMetaTestAsset(configSnapshot.data() || {}, workspaceId, integrationId, String(integration.wabaId || ''), String(integration.phoneNumberId || ''))) return '';
+    const workspaceSnapshot = await db.doc(`workspaces/${workspaceId}`).get();
+    if (!workspaceSnapshot.exists) return '';
+    const binding = resolveVerifiedInternalMetaBinding(
+      configSnapshot.data() || {},
+      { id: workspaceSnapshot.id, ...workspaceSnapshot.data() },
+      { id: integrationId, workspaceId, ...integration },
+      privateSnap.data() || {},
+    );
+    if (!binding.connected) return '';
     return getRuntimeSecret('META_SYSTEM_USER_TOKEN');
   }
   if (typeof privateSnap.get('customerBusinessTokenEncrypted') !== 'string') return '';
   const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
   return masterKey ? decryptCustomerToken(privateSnap.get('customerBusinessTokenEncrypted'), masterKey) : '';
+}
+
+/** Admin-only connection revalidation can repair stale validation markers after a live Meta check. */
+async function getInternalMetaTokenForValidation(resources: NonNullable<Awaited<ReturnType<typeof loadInternalMetaTestResources>>>) {
+  const integration = resources.integrationSnapshot.data() || {};
+  const credentials = resources.credentialsSnapshot.data() || {};
+  if (resources.integrationId !== INTERNAL_META_TEST_INTEGRATION_ID ||
+      !internalMetaConfigMatchesDocuments(resources.config, integration, credentials)) return '';
+  const workspaceSnapshot = await db.doc(`workspaces/${resources.workspaceId}`).get();
+  const workspace = workspaceSnapshot.data() || {};
+  if (!workspaceSnapshot.exists || workspace.isReviewWorkspace !== true || workspace.environmentMode !== 'test' || workspace.status !== 'active') return '';
+  return getRuntimeSecret('META_SYSTEM_USER_TOKEN');
 }
 
 async function ensureInternalReviewWorkspace(user: { uid: string; email?: string; name?: string }) {
@@ -561,6 +824,35 @@ async function ensureInternalReviewWorkspace(user: { uid: string; email?: string
   return { id: workspaceId, name: workspaceName, isReviewWorkspace: true };
 }
 
+async function ensureInternalReviewWorkspaceMembership(user: { uid: string; email?: string; name?: string }, workspaceId: string) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId)) return null;
+  const workspaceRef = db.doc(`workspaces/${workspaceId}`);
+  const memberRef = db.doc(`workspaces/${workspaceId}/members/${user.uid}`);
+  return db.runTransaction(async (transaction) => {
+    const [workspace, member] = await Promise.all([transaction.get(workspaceRef), transaction.get(memberRef)]);
+    if (!workspace.exists || workspace.get('isReviewWorkspace') !== true) return null;
+    const currentRole = member.exists ? String(member.get('role') || '') : '';
+    const role = workspace.get('ownerId') === user.uid
+      ? 'Owner'
+      : ['Owner', 'Administrator', 'Developer'].includes(currentRole) ? currentRole : 'Developer';
+    const timestamp = FieldValue.serverTimestamp();
+    if (!member.exists) {
+      transaction.create(memberRef, {
+        uid: user.uid,
+        workspaceId,
+        displayName: user.name || user.email || 'Platform Administrator',
+        ...(user.email ? { email: user.email } : {}),
+        role,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
+    } else if (currentRole !== role) {
+      transaction.update(memberRef, { role, updatedAt: timestamp });
+    }
+    return { name: String(workspace.get('name') || 'Konnector Meta Review Test Workspace'), role };
+  });
+}
+
 async function requirePlatformAdmin(req: Request, res: Response) {
   const bearer = req.header('authorization') || '';
   if (!bearer.startsWith('Bearer ')) {
@@ -586,8 +878,8 @@ async function requirePlatformAdmin(req: Request, res: Response) {
   return user;
 }
 
-async function recordInternalMetaError(operation: string, error: unknown) {
-  const safe = sanitizeMetaError(error);
+async function recordInternalMetaError(operation: string, error: unknown, sensitiveValues: string[] = []) {
+  const safe = sanitizeMetaError(error, sensitiveValues);
   const ref = db.doc(INTERNAL_META_TEST_CONFIG_PATH);
   await db.runTransaction(async (transaction) => {
     const snapshot = await transaction.get(ref);
@@ -597,7 +889,8 @@ async function recordInternalMetaError(operation: string, error: unknown) {
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   });
-  logger.warn('Internal Meta test API operation failed', { operation, httpStatus: safe.httpStatus, metaCode: safe.metaCode });
+  logger.warn('Internal Meta test API operation failed', { operation, category: safe.category, stage: safe.stage, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+  return safe;
 }
 
 async function updateInternalMetaTestDiagnostics(workspaceId: string, integrationId: string, values: Record<string, unknown>) {
@@ -617,9 +910,10 @@ async function loadInternalMetaTestResources() {
   const workspaceId = typeof config.workspaceId === 'string' ? config.workspaceId : '';
   const integrationId = typeof config.integrationId === 'string' ? config.integrationId : '';
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId) || !/^[A-Za-z0-9_-]{1,128}$/.test(integrationId)) return null;
+  const paths = internalMetaTestDocumentPaths(workspaceId, integrationId);
   const [integrationSnapshot, credentialsSnapshot] = await Promise.all([
-    db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`).get(),
-    db.doc(privateCredentialDocumentPath(workspaceId, integrationId)).get(),
+    db.doc(paths.integration).get(),
+    db.doc(paths.privateCredentials).get(),
   ]);
   return {
     configRef,
@@ -761,6 +1055,119 @@ app.post('/api/deletion/account', async (req, res) => {
 });
 
 // 2nd-Gen HTTP REST API Gateway (/v1/*)
+function deterministicMetaTemplateId(wabaId: string, name: string, language: string): string {
+  return `meta_${crypto.createHash('sha256').update(`${wabaId}:${name}:${language}`).digest('hex').slice(0, 28)}`;
+}
+
+function templateRecordsFromSnapshot(snapshot: FirebaseFirestore.QuerySnapshot): ExistingTemplateRecord[] {
+  return snapshot.docs.map((document) => ({
+    id: document.id,
+    workspaceId: String(document.get('workspaceId') || document.ref.parent.parent?.id || ''),
+    wabaId: typeof document.get('wabaId') === 'string' ? document.get('wabaId') as string : undefined,
+    name: String(document.get('name') || ''),
+    language: String(document.get('language') || ''),
+    source: typeof document.get('source') === 'string' ? document.get('source') as string : undefined,
+    providerTemplateId: typeof document.get('providerTemplateId') === 'string' ? document.get('providerTemplateId') as string : null,
+  }));
+}
+
+async function workspaceHasOnlyWaba(workspaceId: string, wabaId: string): Promise<boolean> {
+  const snapshot = await db.collection(`workspaces/${workspaceId}/integrations`).where('provider', '==', 'whatsapp').get();
+  const wabas = [...new Set(snapshot.docs
+    .map((document) => document.get('wabaId'))
+    .filter((value): value is string => typeof value === 'string' && value.length > 0))];
+  return wabas.length === 1 && wabas[0] === wabaId;
+}
+
+function enqueueTemplateAudit(
+  batch: FirebaseFirestore.WriteBatch,
+  workspaceId: string,
+  actorUid: string,
+  action: string,
+  summary: string,
+  resourceId: string,
+): void {
+  const id = `log_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  batch.create(db.doc(`workspaces/${workspaceId}/audit_logs/${id}`), {
+    id, workspaceId, actorUid, actorName: actorUid === 'meta_webhook' ? 'Meta' : 'System',
+    action, resourceType: 'template', resourceId, summary: summary.slice(0, 300), createdAt: FieldValue.serverTimestamp(),
+  });
+}
+
+async function reconcileProviderTemplate(
+  workspaceId: string,
+  wabaId: string,
+  actorUid: string,
+  item: MetaTemplate,
+  existingRecords: ExistingTemplateRecord[],
+  existingById: Map<string, FirebaseFirestore.QueryDocumentSnapshot>,
+  allowUnscopedDraft = false,
+): Promise<{ id: string; values: Record<string, unknown>; duplicateIds: string[] }> {
+  const values = normalizeMetaTemplate(item);
+  const providerTemplateId = typeof item.id === 'string' ? item.id : '';
+  if (!providerTemplateId) throw new Error('Meta template response did not include its template ID.');
+  const identity: ProviderTemplateIdentity = {
+    workspaceId, wabaId, name: item.name, language: item.language, providerTemplateId, allowUnscopedDraft,
+  };
+  const deterministicId = deterministicMetaTemplateId(wabaId, item.name, item.language);
+  const plan = planTemplateReconciliation(existingRecords, identity, deterministicId);
+  if (plan.kind === 'ambiguous') {
+    throw Object.assign(new Error('More than one local draft matches this Meta template. Resolve the duplicate records before synchronization.'), {
+      code: 'TEMPLATE_RECONCILIATION_AMBIGUOUS', candidateIds: plan.candidateIds,
+    });
+  }
+  const id = plan.canonicalId;
+  const duplicateIds: string[] = plan.kind === 'new' ? [] : plan.duplicateIds;
+  const matchedDraftId = plan.kind === 'canonical' ? plan.matchedDraftId : undefined;
+  const prior = existingById.get(id)?.data() || {};
+  const archiveRefs = duplicateIds.map((duplicateId) => ({ id: duplicateId, snapshot: existingById.get(duplicateId) }));
+  const batch = db.batch();
+  const canonicalRef = db.doc(`workspaces/${workspaceId}/templates/${id}`);
+  const reconciledFromIds = [...new Set([
+    ...(Array.isArray(prior.reconciledFromIds) ? prior.reconciledFromIds.filter((value): value is string => typeof value === 'string') : []),
+    ...duplicateIds,
+  ])].slice(-20);
+  batch.set(canonicalRef, {
+    ...values,
+    id,
+    workspaceId,
+    wabaId,
+    source: 'meta',
+    providerTemplateId,
+    createdBy: typeof prior.createdBy === 'string' ? prior.createdBy : actorUid,
+    ...(prior.createdAt !== undefined ? { createdAt: prior.createdAt } : { createdAt: FieldValue.serverTimestamp() }),
+    ...(prior.bodyVariableExamples && typeof prior.bodyVariableExamples === 'object' ? { bodyVariableExamples: prior.bodyVariableExamples } : {}),
+    reconciledFromIds,
+    submissionStatus: FieldValue.delete(),
+    submissionStartedAt: FieldValue.delete(),
+    submissionError: FieldValue.delete(),
+    updatedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  for (const duplicate of archiveRefs) {
+    if (!duplicate.snapshot) continue;
+    const archiveId = crypto.createHash('sha256').update(`${workspaceId}:${wabaId}:${item.name}:${item.language}:${providerTemplateId}:${duplicate.id}`).digest('hex');
+    batch.set(db.doc(`workspaces/${workspaceId}/template_reconciliation_archives/${archiveId}`), {
+      workspaceId, wabaId, templateName: item.name, language: item.language, providerTemplateId,
+      originalDocumentId: duplicate.id, canonicalDocumentId: id, originalDocument: duplicate.snapshot.data(),
+      archivedAt: FieldValue.serverTimestamp(), reason: 'provider_template_reconciled',
+    }, { merge: true });
+    batch.delete(duplicate.snapshot.ref);
+  }
+  if (matchedDraftId || duplicateIds.length) {
+    enqueueTemplateAudit(batch, workspaceId, actorUid, 'template.reconciled', `Linked ${item.name} (${item.language}) to its Meta record and preserved the existing template history.`, id);
+  }
+  await batch.commit();
+  existingById.set(id, ({ id, data: () => ({ ...prior, ...values, id, workspaceId, wabaId, source: 'meta', providerTemplateId }) } as unknown) as FirebaseFirestore.QueryDocumentSnapshot);
+  for (const duplicate of archiveRefs) {
+    existingById.delete(duplicate.id);
+  }
+  for (let index = existingRecords.length - 1; index >= 0; index -= 1) {
+    if (existingRecords[index].id === id || duplicateIds.includes(existingRecords[index].id)) existingRecords.splice(index, 1);
+  }
+  existingRecords.push({ id, workspaceId, wabaId, name: item.name, language: item.language, source: 'meta', providerTemplateId });
+  return { id, values, duplicateIds };
+}
+
 app.get('/api/workspaces/:workspaceId/integrations/:integrationId/templates', async (req, res) => {
   const access = await requireWorkspaceDeveloper(req, res, req.params.workspaceId);
   if (!access) return;
@@ -781,21 +1188,25 @@ app.get('/api/workspaces/:workspaceId/integrations/:integrationId/templates', as
       providerTemplates.push(...(Array.isArray(pageResult.data) ? pageResult.data : []));
       next = typeof pageResult.paging?.next === 'string' && pageResult.paging.next.startsWith('https://graph.facebook.com/') ? pageResult.paging.next : null;
     }
-    const batch = db.batch();
-    const synced = providerTemplates.map((item) => {
-      const values = normalizeMetaTemplate(item);
-      const id = `meta_${crypto.createHash('sha256').update(`${integration.wabaId}:${item.name}:${item.language}`).digest('hex').slice(0, 28)}`;
-      batch.set(db.doc(`workspaces/${workspaceId}/templates/${id}`), {
-        ...values, id, workspaceId, wabaId: integration.wabaId, createdBy: access.uid, source: 'meta',
-        createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-      return { id, ...values, source: 'meta' };
-    });
-    if (synced.length) await batch.commit();
+    const current = await db.collection(`workspaces/${workspaceId}/templates`).get();
+    const existingRecords = templateRecordsFromSnapshot(current);
+    const existingById = new Map(current.docs.map((document) => [document.id, document]));
+    const allowUnscopedDraft = await workspaceHasOnlyWaba(workspaceId, String(integration.wabaId));
+    const synced = [];
+    for (const item of providerTemplates) {
+      const result = await reconcileProviderTemplate(workspaceId, String(integration.wabaId), access.uid, item, existingRecords, existingById, allowUnscopedDraft);
+      synced.push({ id: result.id, ...result.values, source: 'meta' });
+    }
     return res.json({ data: synced, source: 'meta', synchronizedAt: new Date().toISOString() });
   } catch (error) {
-    const status = Number((error as { status?: number })?.status) === 403 ? 403 : 502;
-    return res.status(status).json({ error: { code: status === 403 ? 'META_PERMISSION_DENIED' : 'META_API_ERROR', message: 'Unable to retrieve Meta message templates. Check integration permissions and Meta API access.' } });
+    const safe = sanitizeMetaError(error, [token]);
+    logger.warn('Meta template synchronization failed.', { workspaceId, integrationId, category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    const status = safe.httpStatus === 403 ? 403 : safe.httpStatus && safe.httpStatus >= 400 ? safe.httpStatus : 502;
+    return res.status(status).json({ error: {
+      code: safe.metaCode ? `META_${safe.metaCode}` : safe.category === 'insufficient_permissions' ? 'META_PERMISSION_DENIED' : 'META_API_ERROR',
+      message: safe.message,
+      diagnostic: { category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode, errorType: safe.errorType },
+    } });
   }
 });
 
@@ -806,29 +1217,98 @@ app.post('/api/workspaces/:workspaceId/integrations/:integrationId/templates', a
   let draft;
   try { draft = validateTemplateDraft(req.body); }
   catch (error) { return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: error instanceof Error ? error.message : 'Invalid template.' } }); }
+  const metaDraft = { ...draft };
+  delete (metaDraft as Partial<typeof draft>).bodyVariableExamples;
+  const draftId = typeof req.body?.id === 'string' ? req.body.id : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(draftId)) return res.status(400).json({ error: { code: 'DRAFT_ID_REQUIRED', message: 'Submit a saved local draft so its history can be preserved.' } });
   const integrationSnap = await db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`).get();
   const integration = integrationSnap.data();
   if (!integrationSnap.exists || integration?.provider !== 'whatsapp' || !integration?.wabaId) return res.status(404).json({ error: { code: 'INTEGRATION_NOT_FOUND', message: 'Connected WhatsApp integration not found.' } });
   const token = await getIntegrationToken(workspaceId, integrationId, integration);
   if (!token) return res.status(503).json({ error: { code: 'CREDENTIALS_UNAVAILABLE', message: 'This integration has no encrypted customer token.' } });
   const version = String(integration.graphApiVersion || process.env.META_GRAPH_API_VERSION || 'v22.0');
+  const draftRef = db.doc(`workspaces/${workspaceId}/templates/${draftId}`);
+  let lockResult: 'locked' | 'already_submitted' = 'locked';
+  let alreadySubmittedData: { providerTemplateId: string | null; status: string } | null = null;
+  let submissionLockAcquired = false;
   try {
-    const response = await metaGraphRequest<{ id?: string; status?: string }>(
-      `https://graph.facebook.com/${version}/${encodeURIComponent(integration.wabaId)}/message_templates`, token,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) },
+    const transactionResult = await db.runTransaction(async (transaction): Promise<{ state: 'locked' } | { state: 'already_submitted'; data: { providerTemplateId: string | null; status: string } }> => {
+      const snapshot = await transaction.get(draftRef);
+      if (!snapshot.exists || snapshot.get('workspaceId') !== workspaceId || snapshot.get('name') !== draft.name || snapshot.get('language') !== draft.language) {
+        throw Object.assign(new Error('Saved draft does not match the requested template.'), { code: 'DRAFT_NOT_FOUND' });
+      }
+      if (snapshot.get('source') === 'meta' && snapshot.get('providerTemplateId')) {
+        return { state: 'already_submitted', data: {
+          providerTemplateId: String(snapshot.get('providerTemplateId')),
+          status: String(snapshot.get('status') || 'PENDING'),
+        } };
+      }
+      const startedAt = timestampToMillis(snapshot.get('submissionStartedAt'));
+      if (snapshot.get('submissionStatus') === 'submitting' && startedAt !== null && Date.now() - startedAt < 180_000) {
+        throw Object.assign(new Error('This draft is already being submitted. Wait for the current request to finish.'), { code: 'SUBMISSION_IN_PROGRESS' });
+      }
+      if (snapshot.get('source') === 'meta') throw Object.assign(new Error('This Meta template cannot be submitted as a local draft.'), { code: 'DRAFT_NOT_FOUND' });
+      transaction.update(draftRef, {
+        source: 'local', wabaId: integration.wabaId, submissionStatus: 'submitting',
+        submissionStartedAt: FieldValue.serverTimestamp(), submissionError: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp(),
+      });
+      return { state: 'locked' };
+    });
+    lockResult = transactionResult.state;
+    alreadySubmittedData = transactionResult.state === 'already_submitted' ? transactionResult.data : null;
+    submissionLockAcquired = transactionResult.state === 'locked';
+    if (lockResult === 'already_submitted') {
+      return res.status(200).json({ data: { id: draftId, status: alreadySubmittedData?.status || 'PENDING', providerTemplateId: alreadySubmittedData?.providerTemplateId || null, reconciledExisting: true } });
+    }
+
+    // Avoid duplicate provider submissions after a client retry or an earlier timeout.
+    const lookup: { data?: MetaTemplate[] } = await metaGraphRequest(
+      `https://graph.facebook.com/${version}/${encodeURIComponent(integration.wabaId)}/message_templates?name=${encodeURIComponent(draft.name)}&fields=id,name,status,category,language,components,rejected_reason,quality_score&limit=100`, token,
     );
-    const id = `meta_${crypto.createHash('sha256').update(`${integration.wabaId}:${draft.name}:${draft.language}`).digest('hex').slice(0, 28)}`;
-    await db.doc(`workspaces/${workspaceId}/templates/${id}`).set({
-      id, workspaceId, wabaId: integration.wabaId, ...draft, bodyText: (req.body.bodyText as string).trim(),
-      status: response.status === 'APPROVED' ? 'APPROVED' : response.status === 'REJECTED' ? 'REJECTED' : 'PENDING',
-      providerApprovalStatus: response.status || 'PENDING',
-      providerTemplateId: response.id || '', rejectionReason: '', source: 'meta', createdBy: access.uid,
-      createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
-    }, { merge: true });
-    return res.status(201).json({ data: { id, providerTemplateId: response.id || null, status: response.status || 'PENDING' } });
+    const existingProviderTemplate = (lookup.data || []).find((item) => item.name === draft.name && item.language === draft.language);
+    let providerTemplate: MetaTemplate;
+    let wasCreated = false;
+    if (existingProviderTemplate) {
+      providerTemplate = existingProviderTemplate;
+    } else {
+      const response = await metaGraphRequest<{ id?: string; status?: string }>(
+        `https://graph.facebook.com/${version}/${encodeURIComponent(integration.wabaId)}/message_templates`, token,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(metaDraft) },
+      );
+      if (!response.id) throw Object.assign(new Error('Meta accepted the template request without returning a template ID.'), { status: 502, metaCode: 'MISSING_TEMPLATE_ID' });
+      providerTemplate = {
+        id: response.id, name: draft.name, language: draft.language, category: draft.category,
+        status: response.status || 'PENDING', components: metaDraft.components,
+      };
+      wasCreated = true;
+    }
+    const existingSnapshot = await db.collection(`workspaces/${workspaceId}/templates`).get();
+    const records = templateRecordsFromSnapshot(existingSnapshot);
+    const existingById = new Map(existingSnapshot.docs.map((document) => [document.id, document]));
+    const reconciled = await reconcileProviderTemplate(workspaceId, integration.wabaId, access.uid, providerTemplate, records, existingById);
+    return res.status(wasCreated ? 201 : 200).json({ data: {
+      id: reconciled.id, providerTemplateId: providerTemplate.id, status: templateStatusFromProvider(providerTemplate.status),
+      reconciledExisting: !wasCreated,
+    } });
   } catch (error) {
-    const metaCode = (error as { metaCode?: number })?.metaCode;
-    return res.status(Number((error as { status?: number })?.status) === 403 ? 403 : 502).json({ error: { code: metaCode ? `META_${metaCode}` : 'META_API_ERROR', message: 'Meta rejected the template request. Check the category, content, permissions, and business eligibility.' } });
+    const safe = sanitizeMetaError(error, [token]);
+    if (submissionLockAcquired) {
+      await draftRef.set({
+        submissionStatus: 'failed',
+        submissionError: safe,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true }).catch(() => undefined);
+    }
+    const source = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+    const code = typeof source.code === 'string' && /^[A-Z0-9_-]{2,60}$/i.test(source.code)
+      ? source.code
+      : safe.metaCode ? `META_${safe.metaCode}` : 'META_API_ERROR';
+    const http = Number(source.status);
+    const status = http >= 400 && http <= 599 ? http : source.code === 'DRAFT_NOT_FOUND' ? 404 : source.code === 'SUBMISSION_IN_PROGRESS' ? 409 : 502;
+    return res.status(status).json({ error: { code, message: safe.message, diagnostic: {
+      category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode,
+      metaSubcode: safe.metaSubcode, errorType: safe.errorType,
+    } } });
   }
 });
 
@@ -844,17 +1324,27 @@ app.patch('/api/workspaces/:workspaceId/integrations/:integrationId/templates/:t
   if (!integrationSnapshot.exists || integration?.provider !== 'whatsapp' || !integration.wabaId || templateSnap.get('wabaId') !== integration.wabaId) return res.status(404).json({ error: { code: 'INTEGRATION_NOT_FOUND', message: 'The WhatsApp integration for this template was not found.' } });
   const token = await getIntegrationToken(workspaceId, integrationId, integration);
   if (!token) return res.status(503).json({ error: { code: 'CREDENTIALS_UNAVAILABLE', message: 'Integration credentials unavailable.' } });
+  if (templateSnap.get('status') !== 'REJECTED' && templateSnap.get('providerApprovalStatus') !== 'REJECTED') {
+    return res.status(409).json({ error: { code: 'TEMPLATE_NOT_REJECTED', message: 'Only a rejected Meta template can be corrected and resubmitted from this view.' } });
+  }
   let draft;
   try { draft = validateTemplateDraft({ ...templateSnap.data(), ...req.body }); }
   catch { return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Template update is invalid.' } }); }
+  const { bodyVariableExamples, ...metaDraft } = draft;
   const version = String(integration.graphApiVersion || process.env.META_GRAPH_API_VERSION || 'v22.0');
   try {
     await metaGraphRequest(`https://graph.facebook.com/${version}/${encodeURIComponent(String(templateSnap.get('providerTemplateId')))}?name=${encodeURIComponent(String(templateSnap.get('name')))}&language=${encodeURIComponent(String(templateSnap.get('language')))}`, token,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) });
-    await templateRef.update({ ...draft, bodyText: String(req.body.bodyText || templateSnap.get('bodyText')), status: 'PENDING', providerApprovalStatus: 'PENDING', rejectionReason: null, updatedAt: FieldValue.serverTimestamp(), updatedBy: access.uid });
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(metaDraft) });
+    await templateRef.update({ ...metaDraft, bodyVariableExamples, bodyText: String(req.body.bodyText || templateSnap.get('bodyText')), status: 'PENDING', providerApprovalStatus: 'PENDING', rejectionReason: null, lastProviderError: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp(), updatedBy: access.uid });
+    const auditBatch = db.batch();
+    enqueueTemplateAudit(auditBatch, workspaceId, access.uid, 'template.resubmitted', `Submitted corrected template ${templateSnap.get('name')} to Meta for review.`, templateId);
+    await auditBatch.commit();
     return res.json({ data: { id: templateId, status: 'PENDING' } });
-  } catch {
-    return res.status(502).json({ error: { code: 'META_API_ERROR', message: 'Meta did not accept the template update.' } });
+  } catch (error) {
+    const safe = sanitizeMetaError(error, [token]);
+    await templateRef.update({ lastProviderError: safe, updatedAt: FieldValue.serverTimestamp() }).catch(() => undefined);
+    const status = safe.httpStatus && safe.httpStatus >= 400 && safe.httpStatus <= 599 ? safe.httpStatus : 502;
+    return res.status(status).json({ error: { code: safe.metaCode ? `META_${safe.metaCode}` : 'META_API_ERROR', message: safe.message, diagnostic: safe } });
   }
 });
 
@@ -865,6 +1355,7 @@ app.delete('/api/workspaces/:workspaceId/integrations/:integrationId/templates/:
   const templateRef = db.doc(`workspaces/${workspaceId}/templates/${templateId}`);
   const template = await templateRef.get();
   if (!template.exists || template.get('source') !== 'meta') return res.status(404).json({ error: { code: 'META_TEMPLATE_NOT_FOUND', message: 'A synchronized Meta template is required.' } });
+  if (req.body?.confirmation !== template.get('name')) return res.status(400).json({ error: { code: 'CONFIRMATION_REQUIRED', message: 'Confirm the template name before deleting it from Meta.' } });
   const integrationSnapshot = await db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`).get();
   const integration = integrationSnapshot.data();
   if (!integrationSnapshot.exists || integration?.provider !== 'whatsapp' || !integration.wabaId || template.get('wabaId') !== integration.wabaId) return res.status(404).json({ error: { code: 'INTEGRATION_NOT_FOUND', message: 'The WhatsApp integration for this template was not found.' } });
@@ -874,10 +1365,18 @@ app.delete('/api/workspaces/:workspaceId/integrations/:integrationId/templates/:
   try {
     const name = encodeURIComponent(String(template.get('name')));
     await metaGraphRequest(`https://graph.facebook.com/${version}/${encodeURIComponent(String(integration.wabaId))}/message_templates?name=${name}`, token, { method: 'DELETE' });
-    await templateRef.delete();
+    const matching = await db.collection(`workspaces/${workspaceId}/templates`).where('name', '==', template.get('name')).get();
+    const deletable = matching.docs.filter((document) => document.get('source') === 'meta' && document.get('wabaId') === integration.wabaId);
+    const batch = db.batch();
+    for (const document of deletable) batch.delete(document.ref);
+    enqueueTemplateAudit(batch, workspaceId, access.uid, 'template.deleted_from_meta', `Deleted Meta template ${template.get('name')} from the connected WABA.`, templateId);
+    await batch.commit();
     return res.status(204).send();
-  } catch {
-    return res.status(502).json({ error: { code: 'META_API_ERROR', message: 'Meta did not accept the template deletion.' } });
+  } catch (error) {
+    const safe = sanitizeMetaError(error, [token]);
+    logger.warn('Meta template deletion failed.', { workspaceId, integrationId, templateId, category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    const status = safe.httpStatus && safe.httpStatus >= 400 && safe.httpStatus <= 599 ? safe.httpStatus : 502;
+    return res.status(status).json({ error: { code: safe.metaCode ? `META_${safe.metaCode}` : 'META_API_ERROR', message: safe.message, diagnostic: { category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode, errorType: safe.errorType } } });
   }
 });
 
@@ -941,13 +1440,9 @@ app.post('/api/messages/send', async (req, res) => {
   catch { return res.status(503).json({ error: { code: 'CREDENTIALS_UNAVAILABLE', message: 'The encrypted WhatsApp credential cannot be accessed.' } }); }
   if (!accessToken) return res.status(503).json({ error: { code: 'CREDENTIALS_UNAVAILABLE', message: 'The server-side WhatsApp credential is unavailable.' } });
 
-  const serviceWindowValue = conversation.customerServiceWindowExpiresAt;
-  const serviceWindowMillis = serviceWindowValue && typeof serviceWindowValue.toDate === 'function'
-    ? serviceWindowValue.toDate().getTime()
-    : typeof serviceWindowValue === 'string' ? Date.parse(serviceWindowValue) : Number.NaN;
-  const withinServiceWindow = Number.isFinite(serviceWindowMillis) && serviceWindowMillis > Date.now();
+  const withinServiceWindow = isCustomerServiceWindowActive(conversation.customerServiceWindowExpiresAt);
   const hasConsent = hasCurrentWhatsAppConsent(contact);
-  const inboundServiceReply = type === 'text' && withinServiceWindow && Boolean(conversation.lastInboundAt) && contact.optInStatus !== 'opted_out';
+  const inboundServiceReply = type === 'text' && withinServiceWindow && timestampToMillis(conversation.lastInboundAt) !== null && contact.optInStatus !== 'opted_out';
   if (!hasConsent && !inboundServiceReply) {
     return res.status(422).json({ error: { code: 'CONSENT_REQUIRED', message: 'Recorded WhatsApp consent is required, except for a reply to a customer-initiated conversation within the active service window.' } });
   }
@@ -1341,11 +1836,7 @@ app.post('/v1/messages', async (req: Request, res: Response) => {
   }
   const conversation = conversations.empty ? null : conversations.docs[0].data();
   if (type === 'text' || ['image', 'video', 'audio', 'document'].includes(type)) {
-    const windowExpiry = conversation?.customerServiceWindowExpiresAt;
-    const expiryTime = windowExpiry && typeof windowExpiry.toDate === 'function'
-      ? windowExpiry.toDate().getTime()
-      : typeof windowExpiry === 'string' ? Date.parse(windowExpiry) : Number.NaN;
-    if (!Number.isFinite(expiryTime) || expiryTime <= Date.now()) {
+    if (!isCustomerServiceWindowActive(conversation?.customerServiceWindowExpiresAt)) {
       return res.status(422).json({ error: { code: 'WINDOW_EXPIRED_TEMPLATE_REQUIRED', message: 'Free-form messages require an active 24-hour customer service window.' } });
     }
   } else {
@@ -1794,10 +2285,157 @@ async function persistPartnerAddedEvent(event: ReturnType<typeof extractMetaChan
   });
 }
 
-async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[number]) {
+async function resolveWebhookIntegration(
+  event: ReturnType<typeof extractMetaChanges>[number],
+  matchingIntegrations: FirebaseFirestore.QuerySnapshot<FirebaseFirestore.DocumentData>,
+) {
+  const configSnapshot = await db.doc(INTERNAL_META_TEST_CONFIG_PATH).get();
+  const config = configSnapshot.data() || {};
+  if (configSnapshot.exists && isCanonicalInternalMetaTestAsset(config, String(config.workspaceId || ''), INTERNAL_META_TEST_INTEGRATION_ID, event.wabaId, event.phoneNumberId)) {
+    const paths = internalMetaTestDocumentPaths(String(config.workspaceId), INTERNAL_META_TEST_INTEGRATION_ID);
+    const [workspaceSnapshot, integrationSnapshot, credentialsSnapshot] = await Promise.all([
+      db.doc(`workspaces/${String(config.workspaceId)}`).get(),
+      db.doc(paths.integration).get(),
+      db.doc(paths.privateCredentials).get(),
+    ]);
+    if (!workspaceSnapshot.exists || !integrationSnapshot.exists || !credentialsSnapshot.exists) return null;
+    const canonicalWorkspaceId = resolveInternalMetaWebhookTarget(
+      config,
+      { id: workspaceSnapshot.id, ...workspaceSnapshot.data() },
+      integrationSnapshot.data() || {},
+      credentialsSnapshot.data() || {},
+      event,
+    );
+    if (!canonicalWorkspaceId) return null;
+    return { doc: integrationSnapshot, workspaceId: canonicalWorkspaceId, isInternalMetaTest: true as const };
+  }
+
+  if (matchingIntegrations.size !== 1) return null;
+  const integrationDoc = matchingIntegrations.docs[0];
+  if (integrationDoc.id === INTERNAL_META_TEST_INTEGRATION_ID || integrationDoc.get('internalTestAccount') === true) return null;
+  return { doc: integrationDoc, workspaceId: integrationDoc.ref.parent.parent?.id || '', isInternalMetaTest: false as const };
+}
+
+async function processMetaTemplateStatusEvent(event: ReturnType<typeof extractMetaChanges>[number], correlationId: string): Promise<string> {
+  const integrationSnapshot = await db.collectionGroup('integrations').where('wabaId', '==', event.wabaId).get();
+  const candidates = integrationSnapshot.docs.filter((document) => document.get('provider') === 'whatsapp' && document.get('status') !== 'disconnected');
+  const workspaceIds = [...new Set(candidates.map((document) => document.ref.parent.parent?.id || '').filter(Boolean))];
+  const integrationIds = new Set(candidates.map((document) => `${document.ref.parent.parent?.id || ''}/${document.id}`));
+  const candidate = workspaceIds.length === 1 && integrationIds.size === 1 ? candidates[0] : null;
+  const workspaceId = candidate?.ref.parent.parent?.id || '';
+  const eventValue = event.value;
+  const providerTemplateId = typeof eventValue.message_template_id === 'string'
+    ? eventValue.message_template_id
+    : typeof eventValue.template_id === 'string' ? eventValue.template_id : '';
+  const name = typeof eventValue.message_template_name === 'string'
+    ? eventValue.message_template_name
+    : typeof eventValue.name === 'string' ? eventValue.name : '';
+  const languageValue = eventValue.message_template_language ?? eventValue.language;
+  const language = typeof languageValue === 'string'
+    ? languageValue
+    : languageValue && typeof languageValue === 'object' && typeof (languageValue as Record<string, unknown>).code === 'string'
+      ? String((languageValue as Record<string, unknown>).code) : '';
+  const providerStatus = typeof eventValue.event === 'string' ? eventValue.event : eventValue.status;
+  const status = templateStatusFromProvider(providerStatus);
+  const rejectionReason = status === 'REJECTED'
+    ? sanitizeTemplateProviderText(eventValue.reason ?? eventValue.rejection_reason ?? eventValue.message)
+    : '';
+  const dedupeRef = db.doc(`meta_webhook_events/${event.id}`);
+
+  if (!candidate || !workspaceId) {
+    await db.runTransaction(async (transaction) => {
+      const seen = await transaction.get(dedupeRef);
+      if (seen.exists) return;
+      transaction.create(dedupeRef, {
+        provider: 'whatsapp', field: event.field, wabaId: event.wabaId, correlationId,
+        receivedAt: FieldValue.serverTimestamp(), state: 'template_status_unassigned',
+      });
+      transaction.set(db.doc(`meta_webhook_unassigned/${event.id}`), {
+        provider: 'whatsapp', field: event.field, wabaId: event.wabaId, correlationId,
+        receivedAt: FieldValue.serverTimestamp(), state: 'template_status_unassigned', payload: eventValue,
+      });
+    });
+    logger.warn('Meta template status could not be routed to one workspace.', {
+      correlationId, wabaId: event.wabaId, candidateWorkspaceCount: workspaceIds.length, candidateIntegrationCount: integrationIds.size,
+    });
+    return 'template_status_unassigned';
+  }
+
+  if (candidate.id === INTERNAL_META_TEST_INTEGRATION_ID) {
+    const configSnapshot = await db.doc(INTERNAL_META_TEST_CONFIG_PATH).get();
+    const config = configSnapshot.data() || {};
+    if (!configSnapshot.exists || config.workspaceId !== workspaceId || config.integrationId !== candidate.id || config.wabaId !== event.wabaId) {
+      await db.runTransaction(async (transaction) => {
+        const seen = await transaction.get(dedupeRef);
+        if (!seen.exists) transaction.create(dedupeRef, { provider: 'whatsapp', field: event.field, wabaId: event.wabaId, correlationId, receivedAt: FieldValue.serverTimestamp(), state: 'internal_template_binding_unverified' });
+      });
+      logger.warn('Internal Meta template status did not match the canonical verified binding.', { correlationId, workspaceId });
+      return 'internal_template_binding_unverified';
+    }
+  }
+
+  const templateSnapshot = await db.collection(`workspaces/${workspaceId}/templates`).get();
+  const matchingTemplates = templateSnapshot.docs.filter((document) => document.get('source') === 'meta' && document.get('wabaId') === event.wabaId && (
+    (providerTemplateId && document.get('providerTemplateId') === providerTemplateId) ||
+    (!providerTemplateId && name && language && document.get('name') === name && document.get('language') === language)
+  ));
+  const selected = matchingTemplates.length === 1 ? matchingTemplates[0] : null;
+  if (!selected) {
+    await db.runTransaction(async (transaction) => {
+      const seen = await transaction.get(dedupeRef);
+      if (!seen.exists) transaction.create(dedupeRef, {
+        provider: 'whatsapp', field: event.field, wabaId: event.wabaId, correlationId,
+        workspaceId, integrationId: candidate.id, receivedAt: FieldValue.serverTimestamp(),
+        state: 'template_status_record_missing',
+      });
+    });
+    logger.warn('Meta template status had no unique synchronized template record.', {
+      correlationId, workspaceId, integrationId: candidate.id, templateMatched: matchingTemplates.length,
+    });
+    return 'template_status_record_missing';
+  }
+
+  await db.runTransaction(async (transaction) => {
+    const seen = await transaction.get(dedupeRef);
+    if (seen.exists) return;
+    const templateRef = db.doc(`workspaces/${workspaceId}/templates/${selected.id}`);
+    const current = await transaction.get(templateRef);
+    if (!current.exists || current.get('wabaId') !== event.wabaId) {
+      transaction.create(dedupeRef, { provider: 'whatsapp', field: event.field, wabaId: event.wabaId, workspaceId, correlationId, receivedAt: FieldValue.serverTimestamp(), state: 'template_record_changed' });
+      return;
+    }
+    transaction.create(dedupeRef, {
+      provider: 'whatsapp', field: event.field, wabaId: event.wabaId, workspaceId,
+      integrationId: candidate.id, templateId: selected.id, correlationId,
+      receivedAt: FieldValue.serverTimestamp(), state: 'template_status_applied',
+    });
+    transaction.set(templateRef, {
+      status,
+      providerApprovalStatus: String(providerStatus || status).slice(0, 32),
+      rejectionReason,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    const auditId = `log_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    transaction.create(db.doc(`workspaces/${workspaceId}/audit_logs/${auditId}`), {
+      id: auditId, workspaceId, actorUid: 'meta_webhook', actorName: 'Meta', action: 'template.status_updated',
+      resourceType: 'template', resourceId: selected.id,
+      summary: `Meta set ${selected.get('name')} (${selected.get('language')}) to ${status}${rejectionReason ? `: ${rejectionReason}` : ''}`.slice(0, 300),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  });
+  logger.info('Meta template status update processed.', { correlationId, workspaceId, integrationId: candidate.id, templateId: selected.id, status });
+  return 'template_status_applied';
+}
+
+async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[number]): Promise<string> {
+  const correlationId = metaWebhookCorrelationId(event.id);
+  if (event.field === 'message_template_status_update') {
+    return processMetaTemplateStatusEvent(event, correlationId);
+  }
   if (event.field === 'account_update' && event.value.event === 'PARTNER_ADDED') {
     await persistPartnerAddedEvent(event);
-    return;
+    logger.info('Meta webhook account update processed.', { correlationId, outcome: 'partner_added' });
+    return 'partner_added';
   }
 
   const dedupeRef = db.doc(`meta_webhook_events/${event.id}`);
@@ -1808,11 +2446,69 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     .limit(2)
     .get();
 
-  const integrationDoc = integrationQuery.size === 1 ? integrationQuery.docs[0] : null;
+  const resolvedIntegration = await resolveWebhookIntegration(event, integrationQuery);
+  const integrationDoc = resolvedIntegration?.doc || null;
   const integration = integrationDoc?.data();
-  const workspaceId = integrationDoc?.ref.parent.parent?.id;
+  const workspaceId = resolvedIntegration?.workspaceId || '';
+  const isInternalMetaTest = resolvedIntegration?.isInternalMetaTest === true;
+  logger.info('Meta webhook integration resolved.', {
+    correlationId,
+    integrationMatched: Boolean(integrationDoc),
+    internalMetaTest: isInternalMetaTest,
+    matchingIntegrationCount: integrationQuery.size,
+    field: event.field,
+  });
   const messages = event.field === 'messages' && Array.isArray(event.value.messages) ? event.value.messages : [];
   const statuses = event.field === 'messages' && Array.isArray(event.value.statuses) ? event.value.statuses : [];
+  const routedMessages = workspaceId && integrationDoc ? await Promise.all(messages.map(async (messageValue) => {
+    if (!messageValue || typeof messageValue !== 'object') return null;
+    const message = messageValue as Record<string, unknown>;
+    if (typeof message.id !== 'string' || typeof message.from !== 'string') return null;
+    const timestamp = parseMetaMessageTimestamp(message.timestamp);
+    if (!timestamp) {
+      logger.warn('Meta inbound message skipped because its provider timestamp is invalid.', { correlationId, field: event.field });
+      return null;
+    }
+    const normalizedPhone = normalizeMetaPhone(message.from);
+    if (!normalizedPhone) return null;
+    const contactVariants = metaPhoneLookupVariants(message.from);
+    const contactQuery = await db.collection(`workspaces/${workspaceId}/contacts`)
+      .where('phone', 'in', contactVariants).limit(25).get();
+    const contactCandidates = contactQuery.docs.map((snapshot) => ({
+      id: snapshot.id,
+      phone: snapshot.get('phone'),
+      name: snapshot.get('name'),
+      updatedAt: snapshot.get('updatedAt'),
+    }));
+    const normalizedContactId = `meta_${crypto.createHash('sha256').update(normalizedPhone).digest('hex').slice(0, 24)}`;
+    const legacyContactId = `meta_${crypto.createHash('sha256').update(message.from).digest('hex').slice(0, 24)}`;
+    const contactIdsForThreadLookup = [...new Set([
+      ...contactCandidates.map((contact) => contact.id),
+      normalizedContactId,
+      legacyContactId,
+    ])].slice(0, 30);
+    const conversationQuery = await db.collection(`workspaces/${workspaceId}/conversations`)
+      .where('contactId', 'in', contactIdsForThreadLookup).limit(50).get();
+    const existingConversation = findMetaConversation(conversationQuery.docs.map((snapshot) => ({
+      id: snapshot.id,
+      integrationId: snapshot.get('integrationId'),
+      contactId: snapshot.get('contactId'),
+      status: snapshot.get('status'),
+      lastMessageAt: snapshot.get('lastMessageAt'),
+      updatedAt: snapshot.get('updatedAt'),
+    })), String(integration?.id || integrationDoc.id));
+    const existingContact = findMetaContactByPhone(
+      contactCandidates,
+      message.from,
+      typeof existingConversation?.contactId === 'string' ? existingConversation.contactId : undefined,
+    );
+    const contactId = typeof existingConversation?.contactId === 'string'
+      ? existingConversation.contactId
+      : existingContact?.id || normalizedContactId;
+    const conversationId = existingConversation?.id
+      || `conv_${crypto.createHash('sha256').update(`${integrationDoc.id}:${contactId}`).digest('hex').slice(0, 32)}`;
+    return { message, timestamp, normalizedPhone, existingContact, contactId, conversationId, existingConversation };
+  })) : [];
   const statusQueries = workspaceId ? await Promise.all(statuses.map(async (statusValue) => {
     if (!statusValue || typeof statusValue !== 'object') return null;
     const status = statusValue as Record<string, unknown>;
@@ -1826,34 +2522,58 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
       : null;
     return { id: status.id, status: String(status.status), direction: String(messageSnapshot?.get('direction') || ''), ref: messageSnapshot?.ref || null, nestedRef };
   })) : [];
+  const conversationRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+  for (const routedMessage of routedMessages) {
+    if (routedMessage) {
+      conversationRefs.set(routedMessage.conversationId, db.doc(`workspaces/${workspaceId}/conversations/${routedMessage.conversationId}`));
+    }
+  }
   let eventWasProcessed = false;
+  let processingOutcome = 'routed';
   await db.runTransaction(async (transaction) => {
+    processingOutcome = 'routed';
     const seen = await transaction.get(dedupeRef);
-    if (seen.exists) return;
+    if (seen.exists) {
+      processingOutcome = 'duplicate';
+      return;
+    }
     eventWasProcessed = true;
-    const routedWorkspace = integrationQuery.size === 1 && workspaceId
+    const routedWorkspace = integrationDoc && workspaceId
       ? await transaction.get(db.doc(`workspaces/${workspaceId}`))
       : null;
     const workspaceDeleting = Boolean(routedWorkspace?.exists && routedWorkspace.data()?.deletionStatus === 'deletion_requested');
-    const deletedWaba = integrationQuery.size !== 1
+    const deletedWaba = !integrationDoc
       ? await transaction.get(db.doc(deletedWabaTombstonePath(event.wabaId)))
       : null;
-    const isInternalMetaTest = integration?.id === 'internal_meta_test' && integrationQuery.size === 1 && Boolean(workspaceId);
+    const isInternalMetaTest = resolvedIntegration?.isInternalMetaTest === true;
     const internalTestConfig = isInternalMetaTest ? await transaction.get(db.doc(INTERNAL_META_TEST_CONFIG_PATH)) : null;
+    const conversationSnapshots = new Map<string, FirebaseFirestore.DocumentSnapshot>();
+    for (const [conversationId, conversationRef] of conversationRefs) {
+      conversationSnapshots.set(conversationId, await transaction.get(conversationRef));
+    }
     const deletedTenantEvent = Boolean(deletedWaba?.exists);
     const eventData = {
       provider: 'whatsapp',
       field: event.field,
       wabaId: event.wabaId,
       phoneNumberId: event.phoneNumberId,
+      correlationId,
       receivedAt: FieldValue.serverTimestamp(),
-      state: workspaceDeleting ? 'tenant_deletion_in_progress' : deletedTenantEvent ? 'deleted_waba_ignored' : integrationQuery.size === 1 ? 'routed' : 'unassigned',
+      state: workspaceDeleting ? 'tenant_deletion_in_progress' : deletedTenantEvent ? 'deleted_waba_ignored' : integrationDoc ? 'routed' : 'unassigned',
     };
     transaction.create(dedupeRef, eventData);
 
-    if (workspaceDeleting || deletedTenantEvent) return;
+    if (workspaceDeleting) {
+      processingOutcome = 'tenant_deletion_in_progress';
+      return;
+    }
+    if (deletedTenantEvent) {
+      processingOutcome = 'deleted_waba_ignored';
+      return;
+    }
 
-    if (integrationQuery.size !== 1) {
+    if (!integrationDoc) {
+      processingOutcome = 'unassigned_integration';
       const testRef = db.doc(`meta_webhook_unassigned/${event.id}`);
       transaction.set(testRef, {
         ...eventData,
@@ -1864,6 +2584,7 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     }
 
     if (!workspaceId || !integrationDoc || !integration || integration.status === 'disconnected') {
+      processingOutcome = 'inactive_integration';
       transaction.set(db.doc(`meta_webhook_unassigned/${event.id}`), {
         ...eventData,
         state: 'inactive_integration',
@@ -1894,42 +2615,55 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
         }, { merge: true });
       }
     }
-    for (const messageValue of messages) {
-      if (!messageValue || typeof messageValue !== 'object') continue;
-      const message = messageValue as Record<string, unknown>;
-      if (typeof message.id !== 'string' || typeof message.from !== 'string') continue;
-      const contactId = `meta_${crypto.createHash('sha256').update(message.from).digest('hex').slice(0, 24)}`;
+    const latestMessageAtByConversation = new Map<string, number | null>();
+    const latestInboundAtByConversation = new Map<string, unknown>();
+    for (const routedMessage of routedMessages) {
+      if (!routedMessage) continue;
+      const { message, timestamp, normalizedPhone, existingContact, contactId, conversationId } = routedMessage;
+      const messageId = String(message.id);
       const messageRef = db.doc(`workspaces/${workspaceId}/messages/${message.id}`);
       const contactRef = db.doc(`workspaces/${workspaceId}/contacts/${contactId}`);
       const contactValues = Array.isArray(event.value.contacts) ? event.value.contacts : [];
       const contactMatch = contactValues.find((candidate) => candidate && typeof candidate === 'object' &&
-        String((candidate as Record<string, unknown>).wa_id || '') === message.from) as Record<string, unknown> | undefined;
+        normalizeMetaPhone(String((candidate as Record<string, unknown>).wa_id || '')) === normalizedPhone) as Record<string, unknown> | undefined;
       const profile = contactMatch?.profile && typeof contactMatch.profile === 'object'
         ? contactMatch.profile as Record<string, unknown>
         : {};
-      const contactName = typeof profile.name === 'string' ? profile.name : message.from;
-      const timestamp = typeof message.timestamp === 'string' && /^\d+$/.test(message.timestamp)
-        ? new Date(Number(message.timestamp) * 1000)
-        : new Date();
+      const contactName = typeof profile.name === 'string' && profile.name.trim()
+        ? profile.name.trim()
+        : typeof existingContact?.name === 'string' && existingContact.name.trim()
+          ? existingContact.name.trim()
+          : normalizedPhone;
       const textObject = message.text && typeof message.text === 'object' ? message.text as Record<string, unknown> : {};
       const mediaObject = message[typeof message.type === 'string' ? message.type : ''] && typeof message[typeof message.type === 'string' ? message.type : ''] === 'object'
         ? message[typeof message.type === 'string' ? message.type : ''] as Record<string, unknown>
         : {};
-      const conversationId = `conv_${crypto.createHash('sha256').update(`${integrationDoc.id}:${contactId}`).digest('hex').slice(0, 32)}`;
       const conversationRef = db.doc(`workspaces/${workspaceId}/conversations/${conversationId}`);
-      const nestedMessageRef = conversationRef.collection('messages').doc(message.id);
+      const conversationSnapshot = conversationSnapshots.get(conversationId);
+      const nestedMessageRef = conversationRef.collection('messages').doc(messageId);
       const preview = typeof textObject.body === 'string'
         ? textObject.body.slice(0, 120)
         : `[${typeof message.type === 'string' ? message.type : 'message'}]`;
+      const currentLastMessageAt = latestMessageAtByConversation.has(conversationId)
+        ? latestMessageAtByConversation.get(conversationId) ?? null
+        : timestampToMillis(conversationSnapshot?.get('lastMessageAt'));
+      const isNewestMessage = currentLastMessageAt === null || timestamp.getTime() > currentLastMessageAt;
+      if (isNewestMessage) latestMessageAtByConversation.set(conversationId, timestamp.getTime());
+      else if (!latestMessageAtByConversation.has(conversationId)) latestMessageAtByConversation.set(conversationId, currentLastMessageAt);
+      const previousLastInboundAt = latestInboundAtByConversation.has(conversationId)
+        ? latestInboundAtByConversation.get(conversationId)
+        : conversationSnapshot?.get('lastInboundAt');
+      const windowUpdate = nextCustomerServiceWindow('inbound', previousLastInboundAt, timestamp)!;
+      latestInboundAtByConversation.set(conversationId, windowUpdate.lastInboundAt);
       transaction.set(contactRef, {
         id: contactId,
         workspaceId,
         name: contactName,
-        phone: `+${message.from.replace(/^\+/, '')}`,
+        phone: normalizedPhone,
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       const messageRecord = {
-        id: message.id,
+        id: messageId,
         workspaceId,
         integrationId: integration.id || integrationDoc.id,
         conversationId,
@@ -1939,9 +2673,10 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
         ...(typeof mediaObject.id === 'string' ? { mediaId: mediaObject.id } : {}),
         ...(typeof mediaObject.mime_type === 'string' ? { mediaMimeType: mediaObject.mime_type } : {}),
         ...(typeof mediaObject.filename === 'string' ? { mediaFileName: mediaObject.filename.slice(0, 128) } : {}),
-        from: `+${message.from.replace(/^\+/, '')}`,
+        from: normalizedPhone,
         status: 'delivered',
         providerMessageId: message.id,
+        webhookCorrelationId: correlationId,
         isSimulated: false,
         createdAt: timestamp,
       };
@@ -1953,11 +2688,12 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
         integrationId: integration.id || integrationDoc.id,
         contactId,
         contactName,
-        contactPhone: `+${message.from.replace(/^\+/, '')}`,
-        lastMessagePreview: preview,
-        lastMessageAt: timestamp,
-        lastInboundAt: timestamp,
-        customerServiceWindowExpiresAt: new Date(timestamp.getTime() + 24 * 60 * 60 * 1000),
+        contactPhone: normalizedPhone,
+        status: 'open',
+        unreadCount: FieldValue.increment(1),
+        ...(isNewestMessage ? { lastMessagePreview: preview, lastMessageAt: timestamp } : {}),
+        lastInboundAt: windowUpdate.lastInboundAt,
+        customerServiceWindowExpiresAt: windowUpdate.customerServiceWindowExpiresAt,
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
     }
@@ -1970,7 +2706,21 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
       transaction.set(internalTestConfig.ref, { ...internalUpdates, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     }
   });
-  if (!eventWasProcessed) return;
+  if (!eventWasProcessed) {
+    logger.info('Meta webhook duplicate suppressed.', { correlationId, field: event.field, outcome: processingOutcome });
+    return 'duplicate';
+  }
+  logger.info('Meta webhook event processing finished.', {
+    correlationId,
+    field: event.field,
+    outcome: processingOutcome,
+    messageCount: routedMessages.filter(Boolean).length,
+    contactMatches: routedMessages.filter((item) => item?.existingContact).length,
+    conversationMatches: routedMessages.filter((item) => item?.existingConversation).length,
+    persistedStatusCount: statusQueries.filter((item) => item?.ref).length,
+    internalMetaTest: isInternalMetaTest,
+  });
+  return processingOutcome;
 }
 
 // 2nd-Gen Meta Webhook Gateway
@@ -2017,8 +2767,8 @@ export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECT
   // Store verified payloads for asynchronous, idempotent processing.
   const project = process.env.GCLOUD_PROJECT || '';
   const location = 'europe-west1';
-  const queue = 'konnector-webhook-events';
   if (!project) {
+    logger.error('Meta webhook cannot enqueue event: Cloud Functions project is unset.');
     res.status(503).send('Webhook processing unavailable');
     return;
   }
@@ -2039,23 +2789,45 @@ export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECT
     return;
   }
 
-  const parent = tasksClient.queuePath(project, location, queue);
-  try {
-    await Promise.all(changes.map((event) => tasksClient.createTask({
-      parent,
-      task: {
-        httpRequest: {
-          httpMethod: 'POST',
-          url: `https://${location}-${project}.cloudfunctions.net/processWebhookTask`,
-          headers: { 'Content-Type': 'application/json' },
-          body: Buffer.from(JSON.stringify(event)).toString('base64'),
-          oidcToken: { serviceAccountEmail: `${project}@appspot.gserviceaccount.com` },
+  const parent = tasksClient.queuePath(project, location, META_WEBHOOK_TASK_QUEUE_NAME);
+  const workerEndpoint = `https://${location}-${project}.cloudfunctions.net/processWebhookTask`;
+  for (const event of changes) {
+    const correlationId = metaWebhookCorrelationId(event.id);
+    try {
+      await tasksClient.createTask({
+        parent,
+        task: {
+          httpRequest: {
+            httpMethod: 'POST',
+            url: workerEndpoint,
+            headers: { 'Content-Type': 'application/json' },
+            body: encodeMetaWebhookTaskBody(event),
+            oidcToken: { serviceAccountEmail: `${project}@appspot.gserviceaccount.com` },
+          },
         },
-      },
-    })));
-  } catch {
-    res.status(503).send('Unable to queue webhook events');
-    return;
+      });
+      logger.info('Meta webhook event enqueued.', {
+        correlationId,
+        queue: META_WEBHOOK_TASK_QUEUE_NAME,
+        project,
+        region: location,
+        workerEndpoint,
+        field: event.field,
+      });
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code).slice(0, 32)
+        : 'unknown';
+      logger.error('Meta webhook task enqueue failed.', {
+        correlationId,
+        queue: META_WEBHOOK_TASK_QUEUE_NAME,
+        project,
+        region: location,
+        errorCode: code,
+      });
+      res.status(503).send('Unable to queue webhook events');
+      return;
+    }
   }
   res.status(200).json({ received: true });
 });
@@ -2069,8 +2841,45 @@ export const processWebhookTask = onTaskDispatched(
   },
   async (req) => {
     const event = req.data as ReturnType<typeof extractMetaChanges>[number] | undefined;
-    if (!event?.id || !event.value || typeof event.value !== 'object') return;
-    await processMetaEvent(event);
+    const correlationId = metaWebhookCorrelationId(event?.id);
+    if (!event?.id || !event.value || typeof event.value !== 'object') {
+      logger.error('Meta webhook task contains an invalid event payload.', {
+        correlationId,
+        queue: req.queueName,
+        retryCount: req.retryCount,
+        executionCount: req.executionCount,
+        dataPresent: Boolean(req.data),
+      });
+      return;
+    }
+    logger.info('Meta webhook task processing started.', {
+      correlationId,
+      queue: req.queueName,
+      retryCount: req.retryCount,
+      executionCount: req.executionCount,
+      field: event.field,
+    });
+    try {
+      const outcome = await processMetaEvent(event);
+      logger.info('Meta webhook task completed.', {
+        correlationId,
+        queue: req.queueName,
+        retryCount: req.retryCount,
+        outcome,
+      });
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code).slice(0, 32)
+        : 'unknown';
+      logger.error('Meta webhook task processing failed.', {
+        correlationId,
+        queue: req.queueName,
+        retryCount: req.retryCount,
+        executionCount: req.executionCount,
+        errorCode: code,
+      });
+      throw error;
+    }
   }
 );
 

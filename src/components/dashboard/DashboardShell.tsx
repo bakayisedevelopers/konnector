@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
+import { isInternalMetaTestWorkspace } from '../../lib/internalMetaWorkspace.ts';
 import { useTheme } from '../../contexts/ThemeContext.tsx';
 import { BrandMark } from '../BrandMark.tsx';
 import { ActivityLogsView } from './ActivityLogsView.tsx';
@@ -84,7 +85,7 @@ const NAV_ITEMS: { id: NavTabId; label: string; icon: React.ComponentType<{ clas
 ];
 
 export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => void }) {
-  const { user, isSuperAdmin, workspaces, activeWorkspace, activeRole, setActiveWorkspaceId, logout } = useApp();
+  const { user, isSuperAdmin, workspaces, activeWorkspace, activeRole, setActiveWorkspaceId, logout, verifiedInternalMetaWorkspaces } = useApp();
   const { theme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<NavTabId>('overview');
   const [collapsed, setCollapsed] = useState(false);
@@ -95,6 +96,7 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
     : NAV_ITEMS;
 
   const activeLabel = items.find((i) => i.id === activeTab)?.label || 'Overview';
+  const canonicalInternalTestWorkspace = verifiedInternalMetaWorkspaces.length === 1 ? verifiedInternalMetaWorkspaces[0] : null;
 
   const selectTab = (id: NavTabId) => {
     setActiveTab(id);
@@ -259,6 +261,17 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
         </header>
 
         <main className="flex-1 p-6 sm:p-8 max-w-7xl w-full mx-auto">
+          {isInternalMetaTestWorkspace(activeWorkspace) && verifiedInternalMetaWorkspaces.length > 1 && (
+            <div role="status" className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900 dark:border-amber-300/15 dark:bg-amber-300/10 dark:text-amber-100">
+              Multiple review workspaces contain a server-verified internal Meta connection. Messaging stays bound to the Admin Test Lab’s canonical workspace; ask a platform administrator to reconcile duplicate records before sending.
+            </div>
+          )}
+          {canonicalInternalTestWorkspace && activeWorkspace?.id !== canonicalInternalTestWorkspace.id && (
+            <div role="status" className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs leading-5 text-sky-950 dark:border-sky-300/15 dark:bg-sky-300/10 dark:text-sky-100">
+              <span>The verified internal Meta test integration and its templates are stored in {canonicalInternalTestWorkspace.name}. The active workspace does not contain that integration.</span>
+              <button type="button" onClick={() => setActiveWorkspaceId(canonicalInternalTestWorkspace.id)} className="font-semibold underline">Open canonical workspace</button>
+            </div>
+          )}
           {activeTab === 'overview' && <OverviewView onNavigate={(t) => selectTab(t as NavTabId)} />}
           {activeTab === 'workspaces' && <WorkspacesView />}
           {activeTab === 'integrations' && <IntegrationsView onOpenDocs={() => selectTab('docs')} />}

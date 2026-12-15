@@ -39,7 +39,7 @@ export type MessageType =
 export type MessageDirection = 'inbound' | 'outbound';
 export type MessageStatus = 'queued' | 'sent' | 'delivered' | 'read' | 'failed';
 export type TemplateCategory = 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
-export type TemplateStatus = 'APPROVED' | 'PENDING' | 'REJECTED' | 'DRAFT';
+export type TemplateStatus = 'APPROVED' | 'PENDING' | 'REJECTED' | 'PAUSED' | 'DISABLED' | 'DRAFT';
 
 export type WebhookEventType =
   | 'message.received'
@@ -94,6 +94,9 @@ export interface Integration {
   graphApiVersion?: string;
   hasStoredCredentials: boolean;
   healthStatus?: 'healthy' | 'degraded' | 'offline' | 'unconfigured';
+  internalTestAccount?: boolean;
+  assetValidationStatus?: 'verified' | 'failed';
+  assetValidatedAt?: unknown;
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -132,7 +135,7 @@ export interface Conversation {
   unreadCount: number;
   lastMessagePreview?: string;
   lastInboundAt?: unknown;
-  customerServiceWindowExpiresAt?: string;
+  customerServiceWindowExpiresAt?: unknown;
   tags?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -184,6 +187,13 @@ export interface MessageTemplate {
   providerApprovalStatus?: string;
   rejectionReason?: string | null;
   components?: unknown[];
+  bodyVariableExamples?: Record<string, string>;
+  submissionStatus?: 'submitting' | 'failed' | 'submitted';
+  submissionStartedAt?: unknown;
+  submissionError?: Record<string, unknown>;
+  lastProviderError?: Record<string, unknown>;
+  reconciledFromIds?: string[];
+  updatedBy?: string;
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;

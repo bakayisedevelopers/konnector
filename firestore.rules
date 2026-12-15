@@ -163,7 +163,7 @@ service cloud.firestore {
 
     function isValidIntegration(data, workspaceId) {
       return data.keys().hasAll(['id', 'workspaceId', 'provider', 'label', 'onboardingMethod', 'mode', 'status', 'hasStoredCredentials', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceId', 'provider', 'label', 'onboardingMethod', 'mode', 'status', 'wabaId', 'phoneNumberId', 'displayPhoneNumber', 'metaAppId', 'graphApiVersion', 'hasStoredCredentials', 'healthStatus', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceId', 'provider', 'label', 'onboardingMethod', 'mode', 'status', 'wabaId', 'phoneNumberId', 'displayPhoneNumber', 'metaAppId', 'graphApiVersion', 'hasStoredCredentials', 'healthStatus', 'internalTestAccount', 'assetValidationStatus', 'assetValidatedAt', 'createdBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.workspaceId == workspaceId &&
         (data.provider in ['whatsapp', 'instagram', 'messenger', 'telegram', 'facebook_pages', 'tiktok', 'linkedin', 'x', 'email', 'sms', 'ai_agents', 'custom_api']) &&
@@ -178,6 +178,9 @@ service cloud.firestore {
         isOptionalBoundedString(data, 'graphApiVersion', 16) &&
         data.hasStoredCredentials is bool &&
         (!('healthStatus' in data) || (data.healthStatus in ['healthy', 'degraded', 'offline', 'unconfigured'])) &&
+        (!('internalTestAccount' in data) || data.internalTestAccount is bool) &&
+        (!('assetValidationStatus' in data) || (data.assetValidationStatus in ['verified', 'failed'])) &&
+        (!('assetValidatedAt' in data) || data.assetValidatedAt is timestamp) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -261,7 +264,7 @@ service cloud.firestore {
 
     function isValidTemplate(data, workspaceId) {
       return data.keys().hasAll(['id', 'workspaceId', 'name', 'category', 'language', 'bodyText', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceId', 'name', 'category', 'language', 'bodyText', 'headerText', 'footerText', 'status', 'createdBy', 'createdAt', 'updatedAt', 'source', 'wabaId', 'providerTemplateId', 'providerApprovalStatus', 'rejectionReason', 'components']) &&
+        data.keys().hasOnly(['id', 'workspaceId', 'name', 'category', 'language', 'bodyText', 'headerText', 'footerText', 'status', 'createdBy', 'createdAt', 'updatedAt', 'source', 'wabaId', 'providerTemplateId', 'providerApprovalStatus', 'rejectionReason', 'components', 'bodyVariableExamples', 'submissionStatus', 'submissionStartedAt', 'submissionError', 'lastProviderError', 'reconciledFromIds', 'updatedBy']) &&
         isValidId(data.id) &&
         data.workspaceId == workspaceId &&
         isBoundedString(data.name, 2, 128) &&
@@ -277,7 +280,14 @@ service cloud.firestore {
         isOptionalBoundedString(data, 'providerApprovalStatus', 32) &&
         isOptionalBoundedString(data, 'rejectionReason', 500) &&
         (!('components' in data) || (data.components is list && data.components.size() <= 10)) &&
-        (data.status in ['APPROVED', 'PENDING', 'REJECTED', 'DRAFT']) &&
+        (data.status in ['APPROVED', 'PENDING', 'REJECTED', 'PAUSED', 'DISABLED', 'DRAFT']) &&
+        (!('bodyVariableExamples' in data) || data.bodyVariableExamples is map) &&
+        (!('submissionStatus' in data) || data.submissionStatus in ['submitting', 'failed', 'submitted']) &&
+        (!('submissionStartedAt' in data) || data.submissionStartedAt is timestamp) &&
+        (!('submissionError' in data) || data.submissionError is map) &&
+        (!('lastProviderError' in data) || data.lastProviderError is map) &&
+        (!('reconciledFromIds' in data) || (data.reconciledFromIds is list && data.reconciledFromIds.size() <= 20)) &&
+        isOptionalBoundedString(data, 'updatedBy', 128) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -596,14 +606,15 @@ service cloud.firestore {
       match /integrations/{integrationId} {
         allow get: if isValidId(workspaceId) && isValidId(integrationId) && (isWorkspaceMember(workspaceId) || isAdmin());
         allow list: if isWorkspaceMember(workspaceId) || isAdmin();
-        allow create: if isVerifiedUser() && isValidId(workspaceId) && isValidId(integrationId) &&
+        // This integration and its validation state are written only by the Admin SDK.
+        allow create: if integrationId != 'internal_meta_test' && isVerifiedUser() && isValidId(workspaceId) && isValidId(integrationId) &&
           isValidIntegration(incoming(), workspaceId) &&
           incoming().id == integrationId &&
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           (isWorkspaceDeveloper(workspaceId) || isAdmin());
-        allow update: if isVerifiedUser() && isValidId(workspaceId) && isValidId(integrationId) &&
+        allow update: if integrationId != 'internal_meta_test' && isVerifiedUser() && isValidId(workspaceId) && isValidId(integrationId) &&
           isValidIntegration(incoming(), workspaceId) && (
             isAdmin() || (
               isWorkspaceDeveloper(workspaceId) &&
@@ -615,7 +626,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['label', 'onboardingMethod', 'mode', 'status', 'wabaId', 'phoneNumberId', 'displayPhoneNumber', 'metaAppId', 'graphApiVersion', 'hasStoredCredentials', 'healthStatus', 'updatedAt'])
             )
           );
-        allow delete: if isValidId(workspaceId) && isValidId(integrationId) && (isWorkspaceAdmin(workspaceId) || isAdmin());
+        allow delete: if integrationId != 'internal_meta_test' && isValidId(workspaceId) && isValidId(integrationId) && (isWorkspaceAdmin(workspaceId) || isAdmin());
       }
 
       match /contacts/{contactId} {
@@ -736,10 +747,13 @@ service cloud.firestore {
               incoming().createdBy == existing().createdBy &&
               incoming().createdAt == existing().createdAt &&
               incoming().updatedAt == request.time &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['bodyText', 'headerText', 'footerText', 'status', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'language', 'bodyText', 'headerText', 'footerText', 'bodyVariableExamples', 'status', 'updatedAt'])
             )
           );
-        allow delete: if isValidId(workspaceId) && isValidId(templateId) && (isWorkspaceAdmin(workspaceId) || isAdmin());
+        allow delete: if isValidId(workspaceId) && isValidId(templateId) && (
+          isAdmin() || isWorkspaceAdmin(workspaceId) ||
+          (isWorkspaceDeveloper(workspaceId) && existing().source != 'meta')
+        );
       }
 
       match /api_keys/{keyId} {

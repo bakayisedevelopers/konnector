@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { timestampToDate } from '../../src/lib/customerServiceWindow.ts';
 import type { EnvironmentMode } from '../../src/shared/types.ts';
 import type {
   ConnectionValidationResult,
@@ -13,11 +14,9 @@ function resolveGraphVersion(override?: string): string {
   return override?.trim() || process.env.META_GRAPH_API_VERSION?.trim() || 'v22.0';
 }
 
-export function isWithin24HourWindow(windowExpiresAt?: string | null): boolean {
-  if (!windowExpiresAt) return false;
-  const expiryMs = Date.parse(windowExpiresAt);
-  if (Number.isNaN(expiryMs)) return false;
-  return expiryMs > Date.now();
+export function isWithin24HourWindow(windowExpiresAt?: unknown | null, nowMillis = Date.now()): boolean {
+  const expiry = timestampToDate(windowExpiresAt);
+  return Boolean(expiry && expiry.getTime() > nowMillis);
 }
 
 export function buildWhatsAppGraphPayload(input: OutboundMessageInput): Record<string, unknown> {

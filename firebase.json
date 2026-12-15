@@ -17,6 +17,7 @@
       ],
       "rewrites": [
         { "source": "/auth/bakayise/callback", "destination": "/index.html" },
+        { "source": "/auth/bakayise/migration-callback", "destination": "/index.html" },
         { "source": "/api/oauth/meta/callback", "function": "api" },
         { "source": "/api/meta/**", "function": "api" },
         { "source": "/api/deletion/**", "function": "api" },
@@ -38,6 +39,7 @@
       ],
       "rewrites": [
         { "source": "/auth/bakayise/callback", "destination": "/index.html" },
+        { "source": "/auth/bakayise/migration-callback", "destination": "/index.html" },
         { "source": "/api/oauth/meta/callback", "function": "api" },
         { "source": "/api/meta/**", "function": "api" },
         { "source": "/api/deletion/**", "function": "api" },
