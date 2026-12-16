@@ -88,7 +88,9 @@ export function SettingsView() {
   const photo = profile ? readText(profile, ['photoURL', 'photoUrl', 'avatarUrl', 'profilePicture', 'picture']) : '';
 
   const editInCentral = () => {
-    window.location.assign('https://bakayise.com/account/profile');
+    const centralUrl = new URL('https://bakayise.com/account/profile');
+    centralUrl.searchParams.set('returnTo', window.location.href);
+    window.location.assign(centralUrl.toString());
   };
 
   const canManageBillingAccounts = activeRole === 'Owner' || activeRole === 'Administrator';

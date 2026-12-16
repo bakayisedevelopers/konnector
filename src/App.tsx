@@ -63,7 +63,7 @@ function AppRouter() {
           initialMode="signin"
           allowSignup={false}
           allowSharedAccountSignIn
-          sharedAccountButtonLabel="Sign in with Bakayise Central"
+          sharedAccountButtonLabel="Sign In"
           showBackButton={false}
           onBack={() => {}}
           onOpenLegal={setLegalDoc}

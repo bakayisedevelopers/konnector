@@ -1384,8 +1384,14 @@ app.post('/api/workspaces/:workspaceId/billing/outstanding-checkout', async (req
     logger.warn('Outstanding Paystack checkout initialization failed', {
       workspaceId, actorUid: access.uid,
       httpStatus: error instanceof PaystackRequestError ? error.httpStatus : null,
+      providerCode: error instanceof PaystackRequestError ? error.providerCode : null,
+      providerMessage: error instanceof PaystackRequestError ? error.providerMessage : null,
     });
-    return res.status(502).json({ error: { code: 'PAYMENT_SETUP_FAILED', message: 'Paystack could not start the outstanding balance payment.' } });
+    const providerMessage = error instanceof PaystackRequestError ? error.providerMessage : null;
+    const message = providerMessage
+      ? `Paystack rejected the outstanding balance request: ${providerMessage}. Check the billing details or contact support.`
+      : 'Paystack could not start the outstanding balance payment. Try again shortly.';
+    return res.status(502).json({ error: { code: 'PAYMENT_SETUP_FAILED', message } });
   }
 });
 
@@ -1476,8 +1482,14 @@ app.post('/api/workspaces/:workspaceId/billing/payment-methods', async (req, res
     logger.warn('Paystack card setup initialization failed', {
       workspaceId, actorUid: access.uid,
       httpStatus: error instanceof PaystackRequestError ? error.httpStatus : null,
+      providerCode: error instanceof PaystackRequestError ? error.providerCode : null,
+      providerMessage: error instanceof PaystackRequestError ? error.providerMessage : null,
     });
-    return res.status(502).json({ error: { code: 'PAYMENT_SETUP_FAILED', message: 'Paystack could not start card verification. No workspace billing change was made.' } });
+    const providerMessage = error instanceof PaystackRequestError ? error.providerMessage : null;
+    const message = providerMessage
+      ? `Paystack rejected the R1 card verification request: ${providerMessage}. No workspace billing change was made.`
+      : 'Paystack could not start card verification. No workspace billing change was made. Try again shortly.';
+    return res.status(502).json({ error: { code: 'PAYMENT_SETUP_FAILED', message } });
   }
 });
 

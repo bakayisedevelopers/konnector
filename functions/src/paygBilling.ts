@@ -48,12 +48,32 @@ export function summarizeOutstandingInvoices(invoices: OutstandingInvoiceRecord[
 
 export class PaystackRequestError extends Error {
   readonly httpStatus: number;
+  readonly providerCode: string | null;
+  readonly providerMessage: string | null;
 
-  constructor(httpStatus: number) {
+  constructor(httpStatus: number, providerCode: string | null = null, providerMessage: string | null = null) {
     super(`Paystack request failed with HTTP ${httpStatus}.`);
     this.name = 'PaystackRequestError';
     this.httpStatus = httpStatus;
+    this.providerCode = providerCode;
+    this.providerMessage = providerMessage;
   }
+}
+
+function sanitizePaystackDiagnostic(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const safe = value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/Bearer\s+\S+/gi, '[redacted credential]')
+    .replace(/sk_(?:test|live)_[A-Za-z0-9_-]+/gi, '[redacted credential]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted email]')
+    .replace(/konnector_[a-f0-9]{24}/gi, '[redacted reference]')
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[redacted value]')
+    .replace(/\+?\d[\d ()-]{7,}\d/g, '[redacted number]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  return safe || null;
 }
 
 export async function paystackRequest(
@@ -72,7 +92,10 @@ export async function paystackRequest(
   });
   const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
   if (!response.ok || payload.status !== true || !payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) {
-    throw new PaystackRequestError(response.status);
+    const code = typeof payload.code === 'string' && /^[A-Za-z0-9_-]{1,48}$/.test(payload.code)
+      ? payload.code
+      : null;
+    throw new PaystackRequestError(response.status, code, sanitizePaystackDiagnostic(payload.message));
   }
   return payload.data as Record<string, unknown>;
 }
