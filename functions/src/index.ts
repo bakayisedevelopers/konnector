@@ -914,7 +914,44 @@ async function requireWorkspaceDeveloper(req: Request, res: Response, workspaceI
     res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Workspace developer access is required.' } });
     return null;
   }
-  return { uid: user.uid, email: typeof user.email === 'string' ? user.email : '', workspace: workspace.data() || {} };
+  return {
+    uid: user.uid,
+    email: typeof user.email === 'string' ? user.email : '',
+    billingEmail: resolveVerifiedBillingEmail(user),
+    workspace: workspace.data() || {},
+  };
+}
+
+/**
+ * Broker-created product Auth users intentionally have no email on their
+ * Firebase Auth record. Their verified Central email is retained in
+ * server-issued custom claims instead. Use that identity for payment provider
+ * customer records, while rejecting stale/mismatched product and Central
+ * addresses.
+ */
+function resolveVerifiedBillingEmail(user: DecodedIdToken): string | null {
+  if (user.email_verified !== true) return null;
+  const claims = user as DecodedIdToken & {
+    bakayiseUid?: unknown;
+    bakayiseEmail?: unknown;
+    bakayiseEmailVerified?: unknown;
+  };
+  const productEmail = typeof user.email === 'string' ? user.email.trim() : '';
+  const centralEmail = typeof claims.bakayiseEmail === 'string' ? claims.bakayiseEmail.trim() : '';
+  const centralUid = typeof claims.bakayiseUid === 'string' ? claims.bakayiseUid.trim() : '';
+  const hasCentralIdentity = Boolean(centralUid || centralEmail || claims.bakayiseEmailVerified === true);
+
+  if (hasCentralIdentity) {
+    if (claims.bakayiseEmailVerified !== true || !centralUid || !isValidBillingEmail(centralEmail)) return null;
+    if (productEmail && productEmail.toLowerCase() !== centralEmail.toLowerCase()) return null;
+    return centralEmail;
+  }
+
+  return isValidBillingEmail(productEmail) ? productEmail : null;
+}
+
+function isValidBillingEmail(email: string): boolean {
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 const API_KEY_ALLOWED_SCOPES = new Set(['messages:write']);
@@ -1284,11 +1321,12 @@ async function requireBillingUser(req: Request, res: Response) {
   }
   try {
     const user = await getAuth().verifyIdToken(bearer.slice(7).trim(), true);
-    if (user.email_verified !== true || typeof user.email !== 'string' || !user.email.includes('@')) {
+    const email = resolveVerifiedBillingEmail(user);
+    if (!email) {
       res.status(403).json({ error: { code: 'VERIFIED_EMAIL_REQUIRED', message: 'A verified email address is required for billing.' } });
       return null;
     }
-    return { uid: user.uid, email: user.email };
+    return { uid: user.uid, email };
   } catch {
     res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } });
     return null;
@@ -1331,6 +1369,7 @@ app.post('/api/workspaces/:workspaceId/billing/outstanding-checkout', async (req
   const workspaceId = req.params.workspaceId;
   const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
   if (!access) return;
+  if (!access.billingEmail) return res.status(403).json({ error: { code: 'VERIFIED_EMAIL_REQUIRED', message: 'A verified Bakayise account email is required for Paystack billing.' } });
   const accountId = String(access.workspace.billingAccountId || '');
   const owned = await requireBillingAccountOwner(accountId, access.uid, res);
   if (!owned) return;
@@ -1365,7 +1404,7 @@ app.post('/api/workspaces/:workspaceId/billing/outstanding-checkout', async (req
     callbackUrl.searchParams.set('workspaceId', workspaceId);
     const result = await paystackRequest(secretKey, 'transaction/initialize', {
       body: {
-        email: access.email,
+        email: access.billingEmail,
         amount: summary.outstandingAmountCents,
         currency: 'ZAR',
         reference,
@@ -1415,6 +1454,7 @@ app.post('/api/workspaces/:workspaceId/billing/payment-methods', async (req, res
   const workspaceId = req.params.workspaceId;
   const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
   if (!access) return;
+  if (!access.billingEmail) return res.status(403).json({ error: { code: 'VERIFIED_EMAIL_REQUIRED', message: 'A verified Bakayise account email is required for Paystack billing.' } });
   const accountId = String(access.workspace.billingAccountId || '');
   const owned = await requireBillingAccountOwner(accountId, access.uid, res);
   if (!owned) return;
@@ -1460,7 +1500,7 @@ app.post('/api/workspaces/:workspaceId/billing/payment-methods', async (req, res
     callbackUrl.searchParams.set('workspaceId', workspaceId);
     const result = await paystackRequest(secretKey, 'transaction/initialize', {
       body: {
-        email: access.email,
+        email: access.billingEmail,
         amount: PAYSTACK_CARD_VERIFICATION_CENTS,
         currency: 'ZAR',
         reference,
