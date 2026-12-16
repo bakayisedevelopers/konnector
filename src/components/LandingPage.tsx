@@ -14,7 +14,6 @@ import {
   Webhook,
 } from 'lucide-react';
 import { useTheme } from '../contexts/ThemeContext.tsx';
-import { PROVIDER_CATALOG } from '../shared/constants.ts';
 import { BrandMark } from './BrandMark.tsx';
 
 interface LandingPageProps {
@@ -25,10 +24,11 @@ interface LandingPageProps {
   onOpenLegal: (type: 'privacy' | 'terms') => void;
 }
 
+const API_BASE = 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1';
+
 const CODE_SNIPPETS: Record<string, string> = {
-  cURL: `curl -X POST https://api.konnector.example/v1/messages \\
+  cURL: `curl -X POST ${API_BASE}/messages \\
   -H "Authorization: Bearer kn_live_YOUR_API_KEY" \\
-  -H "Idempotency-Key: order-9821-confirm" \\
   -H "Content-Type: application/json" \\
   -d '{
     "channel": "whatsapp",
@@ -39,11 +39,10 @@ const CODE_SNIPPETS: Record<string, string> = {
       "text": "Your reservation has been confirmed."
     }
   }'`,
-  'Node.js': `const response = await fetch("https://api.konnector.example/v1/messages", {
+  'Node.js': `const response = await fetch("${API_BASE}/messages", {
   method: "POST",
   headers: {
     "Authorization": \`Bearer \${process.env.KONNECTOR_API_KEY}\`,
-    "Idempotency-Key": "order-9821-confirm",
     "Content-Type": "application/json"
   },
   body: JSON.stringify({
@@ -62,7 +61,7 @@ export const notifyBooking = onDocumentCreated("bookings/{id}", async (event) =>
   const booking = event.data?.data();
   if (!booking) return;
 
-  await fetch("https://api.konnector.example/v1/messages", {
+  await fetch("${API_BASE}/messages", {
     method: "POST",
     headers: {
       "Authorization": \`Bearer \${process.env.KONNECTOR_API_KEY}\`,
@@ -80,10 +79,9 @@ export const notifyBooking = onDocumentCreated("bookings/{id}", async (event) =>
   Python: `import os, requests
 
 res = requests.post(
-    "https://api.konnector.example/v1/messages",
+    "${API_BASE}/messages",
     headers={
         "Authorization": f"Bearer {os.environ['KONNECTOR_API_KEY']}",
-        "Idempotency-Key": "order-9821-confirm",
     },
     json={
         "channel": "whatsapp",
@@ -96,7 +94,7 @@ res = requests.post(
 )
 print(res.status_code, res.json())`,
   PHP: `<?php
-$ch = curl_init("https://api.konnector.example/v1/messages");
+$ch = curl_init("${API_BASE}/messages");
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_RETURNTRANSFER => true,
@@ -118,23 +116,23 @@ $response = curl_exec($ch);`,
 const FAQS = [
   {
     q: 'Does Konnector use Twilio or third-party WhatsApp BSPs?',
-    a: 'No. Konnector integrates directly with Meta’s official WhatsApp Cloud API (Graph API). You connect your own Meta App and WhatsApp Business Account credentials, which are encrypted on the server and never exposed to browsers.',
+    a: 'Konnector uses Meta’s official WhatsApp Cloud API. Customer connection setup is currently restricted; authorized server administrators manage the WhatsApp credentials, which are not exposed to browser clients.',
   },
   {
     q: 'Can external applications integrate without using Firebase?',
-    a: 'Yes. External websites, mobile apps, Node.js, Python, PHP, or Firebase backends authenticate exclusively with workspace-scoped Bearer API keys (kn_test_ or kn_live_) against the versioned REST API.',
+    a: 'Yes. Server-side applications can use workspace-scoped Bearer API keys (kn_test_ or kn_live_) with the WhatsApp message endpoint. Keep API keys on a trusted server, not in browser or mobile app code.',
   },
   {
     q: 'Which channels are functional today versus planned?',
-    a: 'WhatsApp Cloud API is the primary functional integration in Phase 1, including text, media, interactive messages, approved templates, and the 24-hour customer service window. Additional social and messaging providers are clearly marked as coming soon until fully implemented.',
+    a: 'Konnector currently focuses on WhatsApp Business Cloud API: contacts, approved message templates, and workspace messages. Other integrations are not available in the customer console yet.',
   },
   {
     q: 'How does Konnector protect sensitive Meta tokens and API keys?',
     a: 'WhatsApp access tokens and app secrets are encrypted with AES-256-GCM on the backend and are never returned to client browsers. API keys are hashed with SHA-256 and shown in plaintext only once upon creation.',
   },
   {
-    q: 'Is Konnector ready for South Africa’s POPIA and Meta App Review?',
-    a: 'Yes. Konnector supports configurable data retention windows, workspace deletion, data export, a Meta Data Deletion Callback endpoint, and dedicated test workspaces for App Review verification.',
+    q: 'How are customer WhatsApp connections enabled?',
+    a: 'Customer connection setup and Embedded Signup are currently restricted. Workspace access is enabled by the Konnector team while Meta approval is pending.',
   },
 ];
 
@@ -206,13 +204,13 @@ export function LandingPage({
         <section className="max-w-7xl mx-auto px-6 pt-16 pb-20 grid lg:grid-cols-12 gap-12 items-stretch">
           <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
             <div className="text-xs font-semibold text-emerald-700 dark:text-lime-400">
-              Connect once. Build anything. · Multi-tenant integration infrastructure
+              WhatsApp Business Cloud API workspace
             </div>
             <h1 className="text-4xl sm:text-5xl lg:text-[3.5rem] font-bold tracking-tight leading-[1.08] text-balance text-slate-900 dark:text-slate-50">
-              One platform. Endless connections.
+              Manage WhatsApp messages in one workspace.
             </h1>
             <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-              Connect messaging platforms, social media, business applications and AI systems through one unified developer infrastructure.
+              Organize opted-in contacts, use Meta-approved message templates, and manage WhatsApp conversations with a workspace-scoped API.
             </p>
             <div className="flex flex-wrap items-center gap-4 pt-2">
               <button
@@ -261,7 +259,7 @@ export function LandingPage({
                 01. Decoupled adapter architecture
               </h2>
               <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400">
-                Eliminate repetitive provider integrations. External apps communicate with one stable REST contract while Konnector handles authentication, workspace isolation, signature validation, and provider-specific formatting.
+                Connect a workspace to WhatsApp Cloud API, keep contacts and message history together, and send approved messages through a server-side integration.
               </p>
             </div>
 
@@ -295,14 +293,14 @@ export function LandingPage({
                 {
                   icon: MessageSquare,
                   color: 'text-amber-600 dark:text-amber-300',
-                  title: 'Direct WhatsApp Cloud API',
-                  desc: 'Zero intermediary BSP markup. Supports manual credentials and Embedded Signup architecture.',
+                  title: 'WhatsApp Cloud API',
+                  desc: 'Manage the WhatsApp connection and approved message workflows for a workspace.',
                 },
                 {
                   icon: KeyRound,
                   color: 'text-orange-600 dark:text-orange-400',
                   title: 'Cryptographic API keys',
-                  desc: 'SHA-256 hashed keys with test/production prefixes, scopes, expiry, and IP allowlists.',
+                  desc: 'Workspace-scoped keys are stored as SHA-256 hashes and shown once when created.',
                 },
                 {
                   icon: Webhook,
@@ -321,61 +319,27 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* Supported Integrations */}
+        {/* WhatsApp Integration */}
         <section id="integrations" className="max-w-7xl mx-auto px-6 py-20 space-y-10">
           <div className="max-w-2xl space-y-2">
             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-              02. Channel marketplace &amp; roadmap
+              02. WhatsApp Business Cloud API
             </h2>
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400">
-              WhatsApp Cloud API is operational in Phase 1. Upcoming channels follow the same adapter interface and remain clearly labeled until released.
+              Konnector currently provides WhatsApp Cloud API connection status, approved template management, contacts, and message history. Customer connection setup remains restricted.
             </p>
           </div>
 
-          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
-            {PROVIDER_CATALOG.map((provider) => {
-              const catAccent =
-                provider.category === 'Messaging'
-                  ? 'text-emerald-700 dark:text-lime-400'
-                  : provider.category === 'Social'
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : provider.category === 'Communication'
-                      ? 'text-amber-700 dark:text-amber-300'
-                      : provider.category === 'Intelligence'
-                        ? 'text-fuchsia-700 dark:text-fuchsia-400'
-                        : 'text-orange-600 dark:text-orange-400';
-              return (
-                <div
-                  key={provider.id}
-                  className={`p-5 rounded-xl border bg-white dark:bg-zinc-900 flex flex-col justify-between space-y-4 ${
-                    provider.implemented
-                      ? 'border-lime-400/80 dark:border-lime-500/50'
-                      : 'border-stone-200 dark:border-zinc-800'
-                  }`}
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{provider.name}</h3>
-                      <span
-                        className={`text-xs font-medium ${
-                          provider.implemented
-                            ? 'text-emerald-700 dark:text-lime-400'
-                            : 'text-slate-500 dark:text-slate-400'
-                        }`}
-                      >
-                        {provider.implemented ? 'Available' : 'Coming soon'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      {provider.description}
-                    </p>
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 pt-2 border-t border-stone-100 dark:border-zinc-800">
-                    <span className={`font-medium ${catAccent}`}>{provider.category}</span> · {provider.capabilities.slice(0, 2).join(' · ')}
-                  </div>
-                </div>
-              );
-            })}
+          <div className="grid gap-5 md:grid-cols-2">
+            <div className="rounded-xl border border-lime-400/70 bg-white p-6 dark:border-lime-500/40 dark:bg-zinc-900">
+              <div className="flex items-center gap-3"><MessageSquare className="h-5 w-5 text-emerald-700 dark:text-lime-400" /><h3 className="text-sm font-semibold">WhatsApp Business Cloud API</h3></div>
+              <p className="mt-3 text-xs leading-5 text-slate-600 dark:text-slate-400">Messages, contacts, approved templates, and webhooks are organized within each workspace. External connection onboarding is not open yet.</p>
+              <div className="mt-4 text-xs font-medium text-emerald-700 dark:text-lime-400">Available for authorized workspaces</div>
+            </div>
+            <div className="rounded-xl border border-stone-200 bg-white p-6 text-sm text-slate-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-slate-400">
+              <h3 className="font-semibold text-slate-900 dark:text-slate-100">More integrations will be added later</h3>
+              <p className="mt-3 text-xs leading-5">The customer console currently focuses on WhatsApp Cloud API.</p>
+            </div>
           </div>
         </section>
 
@@ -384,16 +348,16 @@ export function LandingPage({
           <div className="max-w-7xl mx-auto px-6 grid lg:grid-cols-12 gap-10 items-start">
             <div className="lg:col-span-5 space-y-4">
               <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-                03. One provider-independent REST API
+                03. Workspace-scoped WhatsApp API
               </h2>
               <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
-                Send messages, inspect delivery telemetry, manage templates, and query usage from any stack—without embedding Firebase credentials or Meta tokens in your applications.
+                Send WhatsApp messages from your server using a workspace API key. Contact consent, the 24-hour service window, approved templates, and Meta credentials are checked by Konnector.
               </p>
               <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400 pt-2 font-mono">
-                <div>POST /v1/messages · Idempotency-Key supported</div>
-                <div>GET /v1/conversations · Paginated inbox state</div>
-                <div>GET /v1/usage · Daily USD &amp; ZAR estimates</div>
-                <div>POST /v1/webhooks · SSRF-guarded HTTPS delivery</div>
+                <div>GET /v1/health · API availability</div>
+                <div>POST /v1/messages · Send a WhatsApp message</div>
+                <div>API keys are restricted to one workspace</div>
+                <div>Incoming messages appear in the workspace Messages view</div>
               </div>
             </div>
 
@@ -532,7 +496,7 @@ export function LandingPage({
           <div className="flex items-center gap-4">
             <BrandMark />
             <span>·</span>
-            <span>Connect once. Build anything.</span>
+            <span>WhatsApp messaging for your workspace.</span>
           </div>
           <div className="flex items-center gap-5">
             <button type="button" onClick={onOpenDocsPreview} className="hover:text-slate-900 dark:hover:text-slate-200">

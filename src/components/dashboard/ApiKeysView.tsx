@@ -1,25 +1,16 @@
 import React, { useState } from 'react';
 import { Check, Copy, KeyRound, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
-import { db } from '../../lib/firebase.ts';
-import { logWorkspaceAudit, makeSafeId } from '../../lib/firestoreService.ts';
-import { API_KEY_SCOPES, canManageIntegrationsAndKeys } from '../../shared/constants.ts';
+import { makeSafeId } from '../../lib/firestoreService.ts';
+import { canManageIntegrationsAndKeys } from '../../shared/constants.ts';
 
 export function ApiKeysView() {
   const { activeWorkspace, activeRole, user, bundle, runtimeConfig, apiFetch, refreshBundle } = useApp();
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState('');
   const [environment, setEnvironment] = useState<'test' | 'production'>('test');
-  const [selectedScopes, setSelectedScopes] = useState<string[]>([
-    'integrations:read',
-    'messages:write',
-    'messages:read',
-    'conversations:read',
-    'usage:read',
-  ]);
+  const selectedScopes = ['messages:write'];
   const [expiresAt, setExpiresAt] = useState('');
-  const [ipAllowlist, setIpAllowlist] = useState('');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [codeLang, setCodeLang] = useState<'JavaScript' | 'Node.js' | 'Firebase Functions' | 'Python' | 'PHP' | 'cURL'>('cURL');
@@ -29,23 +20,12 @@ export function ApiKeysView() {
   if (!activeWorkspace) return null;
   const canEdit = canManageIntegrationsAndKeys(activeRole);
 
-  const toggleScope = (scope: string) => {
-    setSelectedScopes((prev) =>
-      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]
-    );
-  };
-
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || selectedScopes.length === 0) return;
     setCreating(true);
     setError(null);
     const keyId = makeSafeId('key');
-    const parsedIps = ipAllowlist
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
     try {
       const res = await apiFetch<{ id: string; keyPrefix: string; fullKey: string }>('/api/api-keys', {
         method: 'POST',
@@ -55,27 +35,9 @@ export function ApiKeysView() {
           name: name.trim(),
           environment,
           scopes: selectedScopes,
-          ipAllowlist: parsedIps,
           ...(expiresAt ? { expiresAt: new Date(expiresAt).toISOString() } : {}),
         }),
       });
-
-      await setDoc(doc(db, 'workspaces', activeWorkspace.id, 'api_keys', keyId), {
-        id: keyId,
-        workspaceId: activeWorkspace.id,
-        name: name.trim(),
-        environment,
-        keyPrefix: res.keyPrefix,
-        scopes: selectedScopes,
-        ipAllowlist: parsedIps,
-        status: 'active',
-        ...(expiresAt ? { expiresAt: new Date(expiresAt).toISOString() } : {}),
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await logWorkspaceAudit(activeWorkspace.id, 'api_key.created', 'api_key', `Created ${environment} API key "${name.trim()}"`, keyId);
       setRevealedKey(res.fullKey);
       setName('');
       setShowCreate(false);
@@ -87,18 +49,13 @@ export function ApiKeysView() {
     }
   };
 
-  const handleRotate = async (keyId: string, keyName: string) => {
+  const handleRotate = async (keyId: string) => {
     setError(null);
     try {
       const res = await apiFetch<{ id: string; keyPrefix: string; fullKey: string }>(
         `/api/api-keys/${keyId}/rotate`,
-        { method: 'POST' }
+        { method: 'POST', body: JSON.stringify({ workspaceId: activeWorkspace.id }) }
       );
-      await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'api_keys', keyId), {
-        status: 'active',
-        updatedAt: serverTimestamp(),
-      });
-      await logWorkspaceAudit(activeWorkspace.id, 'api_key.rotated', 'api_key', `Rotated API key "${keyName}"`, keyId);
       setRevealedKey(res.fullKey);
       await refreshBundle();
     } catch (err) {
@@ -106,15 +63,10 @@ export function ApiKeysView() {
     }
   };
 
-  const handleRevoke = async (keyId: string, keyName: string) => {
+  const handleRevoke = async (keyId: string) => {
     setError(null);
     try {
-      await apiFetch(`/api/api-keys/${keyId}`, { method: 'DELETE' });
-      await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'api_keys', keyId), {
-        status: 'revoked',
-        updatedAt: serverTimestamp(),
-      });
-      await logWorkspaceAudit(activeWorkspace.id, 'api_key.revoked', 'api_key', `Revoked API key "${keyName}"`, keyId);
+      await apiFetch(`/api/api-keys/${keyId}`, { method: 'DELETE', body: JSON.stringify({ workspaceId: activeWorkspace.id }) });
       await refreshBundle();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to revoke key.');
@@ -228,41 +180,13 @@ export function ApiKeysView() {
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">IP Allowlist (comma-separated)</label>
-              <input
-                type="text"
-                value={ipAllowlist}
-                onChange={(e) => setIpAllowlist(e.target.value)}
-                placeholder="Optional e.g. 203.0.113.10"
-                className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              />
-            </div>
           </div>
 
-          <div>
-            <div className="text-xs font-medium mb-2">Permission Scopes</div>
-            <div className="flex flex-wrap gap-2">
-              {API_KEY_SCOPES.map((sc) => (
-                <button
-                  key={sc}
-                  type="button"
-                  onClick={() => toggleScope(sc)}
-                  className={`px-2.5 py-1 text-xs font-mono rounded-md border ${
-                    selectedScopes.includes(sc)
-                      ? 'bg-lime-400 text-slate-950 border-lime-500 font-semibold'
-                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  {sc}
-                </button>
-              ))}
-            </div>
-          </div>
+          <div className="text-xs text-slate-600 dark:text-slate-400">Permission: <code className="font-mono">messages:write</code> for this workspace.</div>
 
           <button
             type="submit"
-            disabled={creating || selectedScopes.length === 0}
+            disabled={creating}
             className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
           >
             {creating ? 'Generating...' : 'Generate Key'}
@@ -314,14 +238,14 @@ export function ApiKeysView() {
                         <>
                           <button
                             type="button"
-                            onClick={() => handleRotate(k.id, k.name)}
+                            onClick={() => handleRotate(k.id)}
                             className="inline-flex items-center gap-1 text-emerald-700 dark:text-lime-400 hover:underline"
                           >
                             <RefreshCw className="w-3 h-3" /> Rotate
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleRevoke(k.id, k.name)}
+                            onClick={() => handleRevoke(k.id)}
                             className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 hover:underline"
                           >
                             <Trash2 className="w-3 h-3" /> Revoke

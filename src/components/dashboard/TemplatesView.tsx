@@ -199,7 +199,7 @@ export function TemplatesView() {
   };
 
   return (
-    <div className="space-y-6 min-w-0">
+    <div className="flex h-full min-h-0 min-w-0 flex-col gap-4 sm:gap-5">
       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
         <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">Message Templates</h1>
@@ -262,9 +262,9 @@ export function TemplatesView() {
         <button type="submit" disabled={saving || sequenceInvalid || (variableIndexes.length > 0 && !examplesValid)} className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 disabled:opacity-50">{saving ? 'Saving…' : editingMetaId ? 'Correct and resubmit' : editingDraftId ? 'Save draft' : 'Create draft'}</button>
       </form>}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+      <div className="min-h-0 flex-1 overflow-y-auto scrollbar-hidden grid auto-rows-max grid-cols-1 content-start items-start gap-4 pb-2 min-w-0 lg:grid-cols-2">
         {visibleTemplates.length === 0 ? <div className="lg:col-span-2 p-8 rounded-xl border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">No templates created yet. Create a utility or authentication template to test outbound notifications outside 24h windows.</div> : visibleTemplates.map((template) => (
-          <article key={template.id} className="p-4 sm:p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 min-w-0 overflow-hidden">
+          <article key={template.id} className="self-start p-4 sm:p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 min-w-0 overflow-hidden">
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 min-w-0">
               <div className="inline-flex items-start gap-2 text-sm font-semibold font-mono text-slate-900 dark:text-slate-100 min-w-0 break-all"><FileText className="w-4 h-4 mt-0.5 shrink-0 text-amber-600 dark:text-amber-300" /><span>{template.name}</span></div>
               <span className={`inline-flex self-start shrink-0 rounded-full px-2 py-1 text-[11px] font-semibold ${statusStyle(template.status)}`}>{statusLabel(template.status)}</span>

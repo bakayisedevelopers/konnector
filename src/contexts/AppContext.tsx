@@ -87,7 +87,7 @@ const EMPTY_BUNDLE: WorkspaceDataBundle = {
 };
 
 const DEFAULT_RUNTIME: PublicRuntimeConfig = {
-  apiBaseUrl: 'https://api.konnector.example/v1',
+  apiBaseUrl: 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1',
   metaGraphApiVersion: 'v22.0',
   embeddedSignupEnabled: false,
   billingEnabled: false,
@@ -256,36 +256,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const data = await loadWorkspaceBundle(activeWorkspace.id);
       setBundle(data);
-      // Sync metadata with server vault so external REST API & Meta webhooks recognize workspace
-      if (auth.currentUser.emailVerified) {
-        apiFetch('/api/workspace/sync', {
-          method: 'POST',
-          body: JSON.stringify({
-            workspace: {
-              id: activeWorkspace.id,
-              name: activeWorkspace.name,
-              slug: activeWorkspace.slug,
-              ownerId: activeWorkspace.ownerId,
-              currency: activeWorkspace.currency,
-              environmentMode: activeWorkspace.environmentMode,
-              status: activeWorkspace.status,
-            },
-            role: activeRole || 'Viewer',
-            templates: data.templates.map((t) => ({
-              id: t.id,
-              name: t.name,
-              category: t.category,
-              language: t.language,
-              bodyText: t.bodyText,
-              status: t.status,
-            })),
-          }),
-        }).catch(() => {});
-      }
     } finally {
       setLoadingBundle(false);
     }
-  }, [activeWorkspace, activeRole, apiFetch]);
+  }, [activeWorkspace]);
 
   useEffect(() => {
     if (authReady && user && activeWorkspace) {
@@ -293,12 +267,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [authReady, user, activeWorkspace?.id, refreshBundle]);
 
-  const setActiveWorkspaceId = (id: string) => {
+  const setActiveWorkspaceId = useCallback((id: string) => {
     setActiveWorkspaceIdState(id);
     if (typeof window !== 'undefined') {
       window.localStorage.setItem('konnector_active_ws', id);
     }
-  };
+  }, []);
 
   const dismissWorkspaceLinkRequest = () => {
     pendingWorkspaceDeepLink.current = null;

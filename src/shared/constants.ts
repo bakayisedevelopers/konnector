@@ -146,16 +146,7 @@ export const WEBHOOK_EVENTS: { id: WebhookEventType; label: string; description:
 ];
 
 export const API_KEY_SCOPES = [
-  'integrations:read',
   'messages:write',
-  'messages:read',
-  'conversations:read',
-  'contacts:read',
-  'templates:read',
-  'templates:write',
-  'webhooks:read',
-  'webhooks:write',
-  'usage:read',
 ] as const;
 
 export const DEFAULT_PRICING_MATRIX = [
@@ -230,11 +221,7 @@ export function canSendMessages(role?: WorkspaceRole | null): boolean {
 export function buildOpenApiSpec(baseUrl: string) {
   return {
     openapi: '3.1.0',
-    info: {
-      title: 'Konnector Unified Integration API',
-      version: '1.0.0',
-      description: 'Provider-independent REST API for multi-tenant messaging, templates, webhooks, and workspace usage.',
-    },
+    info: { title: 'Konnector WhatsApp API', version: '1.0.0', description: 'Workspace-scoped WhatsApp Cloud API messaging.' },
     servers: [{ url: baseUrl, description: 'Konnector API Gateway' }],
     components: {
       securitySchemes: {
@@ -245,24 +232,13 @@ export function buildOpenApiSpec(baseUrl: string) {
         },
       },
     },
-    security: [{ BearerAuth: [] }],
     paths: {
-      '/health': { get: { summary: 'API Gateway Health Check', responses: { '200': { description: 'Healthy' } } } },
-      '/integrations': { get: { summary: 'List workspace integrations', responses: { '200': { description: 'Integration list' } } } },
-      '/integrations/{id}': { get: { summary: 'Get integration details', responses: { '200': { description: 'Integration object' } } } },
-      '/messages': { post: { summary: 'Send a provider-independent message', responses: { '202': { description: 'Message accepted' } } } },
-      '/messages/{id}': { get: { summary: 'Get message delivery status', responses: { '200': { description: 'Message record' } } } },
-      '/conversations': { get: { summary: 'List workspace conversations', responses: { '200': { description: 'Paginated conversations' } } } },
-      '/contacts': { get: { summary: 'List workspace contacts', responses: { '200': { description: 'Paginated contacts' } } } },
-      '/templates': {
-        get: { summary: 'List message templates', responses: { '200': { description: 'Templates list' } } },
-        post: { summary: 'Create message template', responses: { '201': { description: 'Template created' } } },
-      },
-      '/usage': { get: { summary: 'Retrieve workspace usage & cost estimates', responses: { '200': { description: 'Usage breakdown' } } } },
-      '/webhooks': {
-        get: { summary: 'List outgoing webhook endpoints', responses: { '200': { description: 'Webhook list' } } },
-        post: { summary: 'Register HTTPS webhook endpoint', responses: { '201': { description: 'Webhook created' } } },
-      },
+      '/health': { get: { summary: 'Check API availability', responses: { '200': { description: 'API is available.' } } } },
+      '/messages': { post: {
+        summary: 'Send a WhatsApp message', security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['integrationId', 'to', 'type', 'content'], properties: { integrationId: { type: 'string' }, to: { type: 'string', description: 'E.164 recipient saved as an opted-in workspace contact.' }, type: { type: 'string', enum: ['text', 'template', 'image', 'video', 'audio', 'document'] }, content: { type: 'object' } } } } } },
+        responses: { '202': { description: 'Message accepted by Meta.' }, '401': { description: 'API key is invalid.' }, '422': { description: 'Recipient consent, template, or 24-hour service-window requirement was not met.' } },
+      } },
     },
   };
 }

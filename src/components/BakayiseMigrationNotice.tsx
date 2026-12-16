@@ -15,6 +15,8 @@ import { useApp } from '../contexts/AppContext.tsx';
 
 export function BakayiseMigrationNotice() {
   const { user } = useApp();
+  const isAdminPortal = typeof window !== 'undefined'
+    && ['admin.konnector.bakayise.com', 'bakayise-konnector-admin.web.app'].includes(window.location.hostname.toLowerCase());
   const [centralUser, setCentralUser] = useState<User | null>(null);
   const [identityUid, setIdentityUid] = useState('');
   const [credentialMigrationRequired, setCredentialMigrationRequired] = useState(false);
@@ -78,11 +80,35 @@ export function BakayiseMigrationNotice() {
     let cancelled = false;
     void autoConnectBakayiseIdentity({ user, force: true }).then((result) => {
       if (cancelled) return;
-      if (result.connected) setMessage('Your Konnector account is connected to your Bakayise account. Your existing workspace access is preserved.');
-      else if (result.warning) setError(result.warning);
+      if (result.connected) {
+        if (!isAdminPortal) {
+          setMessage('Your Konnector account is connected to your Bakayise account. Your existing workspace access is preserved.');
+          return;
+        }
+
+        // Linking adds custom claims to the existing product UID. The UID does
+        // not change, so the initial identity lookup will not run again on its
+        // own. Refresh and verify the claim before dismissing the Admin prompt.
+        void (async () => {
+          try {
+            await user.getIdToken(true);
+            const identity = await getBakayiseIdentity(user);
+            if (cancelled) return;
+            if (!identity?.uid || identity.uid !== centralUser.uid) {
+              setError('The account link was not confirmed in this Konnector session. Retry the connection from this page.');
+              return;
+            }
+            setIdentityUid(identity.uid);
+            setError('');
+            setMessage('Your Konnector account is connected to your Bakayise account. Your existing workspace access is preserved.');
+          } catch {
+            if (!cancelled) setError('Konnector could not confirm the Bakayise account link. Retry the connection from this page.');
+          }
+        })();
+      } else if (result.warning) setError(result.warning);
     });
     return () => { cancelled = true; };
-  }, [user?.uid, centralUser?.uid, identityUid]);
+  }, [user?.uid, centralUser?.uid, identityUid, isAdminPortal]);
 
   const sendVerification = async () => {
     if (!user) return;

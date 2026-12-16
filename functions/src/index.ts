@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
-import { initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { defineSecret } from 'firebase-functions/params';
@@ -30,6 +30,7 @@ import { runRetentionSweep } from './retention.js';
 import { accountDeletionMayProceed, hasRecentAuthTime, workspaceDeletionAuthorized } from './deletion.js';
 import { consumeApiQuota, rateLimitsForPlan } from './rateLimit.js';
 import { metaGraphRequest, normalizeMetaTemplate, sanitizeTemplateProviderText, templateStatusFromProvider, validateTemplateDraft, type MetaTemplate } from './metaTemplates.js';
+import { billingAccountWorkspaceCollectionPath, isSuccessfulPaystackCharge, monthWindowInSouthAfrica, PAYG_MESSAGE_RATES_CENTS, paystackRequest, PaystackRequestError, previousMonthWindowInSouthAfrica, summarizeBillableMessages, summarizeOutstandingInvoices, timestampMillis } from './paygBilling.js';
 import { planTemplateReconciliation, type ExistingTemplateRecord, type ProviderTemplateIdentity } from './templateReconciliation.js';
 import { messageTypeForMime, validateWhatsAppMedia } from './metaMedia.js';
 import { createSignupState, exchangeEmbeddedSignupCode, hashSignupState, signupStateIsUsable, validateSignupIdentifiers } from './metaJsSignup.js';
@@ -41,6 +42,10 @@ export { syncBakayiseIdentityClaims } from './bakayiseIdentity.js';
 
 initializeApp();
 const db = getFirestore();
+const CENTRAL_PROJECT_ID = 'bakayise-company';
+const CENTRAL_VERIFIER_APP_NAME = 'bakayise-central-token-verifier';
+const centralVerifierApp = getApps().find((app) => app.name === CENTRAL_VERIFIER_APP_NAME)
+  || initializeApp({ projectId: CENTRAL_PROJECT_ID }, CENTRAL_VERIFIER_APP_NAME);
 const tasksClient = new CloudTasksClient();
 const KONNECTOR_SECRETS = defineSecret('KONNECTOR_SECRETS');
 const PLATFORM_ADMIN_EMAILS = new Set([
@@ -94,7 +99,7 @@ app.get('/api/config/public', (_req, res) => {
   void configSnapshotPromise.then((configSnapshot) => {
     const config = configSnapshot?.data() || {};
     res.json({
-      apiBaseUrl: '/v1',
+      apiBaseUrl: 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1',
       metaGraphApiVersion: process.env.META_GRAPH_API_VERSION || config.metaGraphApiVersion || 'v22.0',
       embeddedSignupEnabled: false,
       billingEnabled: Boolean(config.billingEnabled),
@@ -102,6 +107,24 @@ app.get('/api/config/public', (_req, res) => {
       metaAppIdConfigured: /^\d{5,32}$/.test(process.env.META_APP_ID || ''),
       embeddedSignupConfigIdConfigured: /^\d{5,32}$/.test(process.env.META_EMBEDDED_SIGNUP_CONFIG_ID || ''),
     });
+  });
+});
+
+app.get('/api/openapi.json', (_req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  return res.json({
+    openapi: '3.1.0',
+    info: { title: 'Konnector WhatsApp API', version: '1.0.0', description: 'Workspace scoped WhatsApp Cloud API messaging.' },
+    servers: [{ url: 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1' }],
+    paths: {
+      '/health': { get: { summary: 'Check API availability', responses: { '200': { description: 'API is available.' } } } },
+      '/messages': { post: {
+        summary: 'Send a WhatsApp message', security: [{ KonnectorApiKey: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['integrationId', 'to', 'type', 'content'], properties: { integrationId: { type: 'string' }, to: { type: 'string', description: 'E.164 recipient already saved as an opted-in workspace contact.' }, type: { type: 'string', enum: ['text', 'template', 'image', 'video', 'audio', 'document'] }, content: { type: 'object' } } } } } },
+        responses: { '202': { description: 'Message accepted by Meta.' }, '401': { description: 'API key is invalid.' }, '422': { description: 'Recipient consent, template, or customer service window requirement was not met.' } },
+      } },
+    },
+    components: { securitySchemes: { KonnectorApiKey: { type: 'http', scheme: 'bearer', bearerFormat: 'Konnector API key' } } },
   });
 });
 
@@ -197,6 +220,95 @@ async function readCanonicalMetaReviewWorkspace() {
   return snapshot;
 }
 
+class WorkspaceMemberResolutionError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function resolveCentralWorkspaceMember(identifier: string, centralIdToken: string, actor: {
+  email?: unknown;
+  bakayiseEmail?: unknown;
+  bakayiseUid?: unknown;
+}) {
+  if (!centralIdToken || centralIdToken.length > 10000) {
+    throw new WorkspaceMemberResolutionError(401, 'CENTRAL_SESSION_REQUIRED', 'Sign in to Bakayise Central in this Admin session to add a Central-only account.');
+  }
+
+  let centralActor: DecodedIdToken;
+  try {
+    centralActor = await getAuth(centralVerifierApp).verifyIdToken(centralIdToken);
+  } catch {
+    throw new WorkspaceMemberResolutionError(401, 'CENTRAL_SESSION_INVALID', 'The Bakayise Central session could not be verified. Sign in to Central again and retry.');
+  }
+  const actorEmail = String(actor.email || actor.bakayiseEmail || '').trim().toLowerCase();
+  const centralActorEmail = String(centralActor.email || '').trim().toLowerCase();
+  const linkedCentralUid = typeof actor.bakayiseUid === 'string' ? actor.bakayiseUid : '';
+  if (centralActor.email_verified !== true || !centralActorEmail
+    || !actorEmail || centralActorEmail !== actorEmail
+    || (linkedCentralUid && linkedCentralUid !== centralActor.uid)) {
+    throw new WorkspaceMemberResolutionError(403, 'CENTRAL_SESSION_MISMATCH', 'The signed-in Konnector Admin and Bakayise Central accounts do not match.');
+  }
+
+  let response: globalThis.Response;
+  try {
+    response = await fetch(`https://${'us-central1'}-${CENTRAL_PROJECT_ID}.cloudfunctions.net/resolveKonnectorWorkspaceMember`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${centralIdToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ data: { identifier } }),
+    });
+  } catch {
+    throw new WorkspaceMemberResolutionError(503, 'CENTRAL_LOOKUP_UNAVAILABLE', 'Bakayise Central could not be reached. No workspace access was changed.');
+  }
+
+  const payload = await response.json().catch(() => ({})) as {
+    result?: Record<string, unknown>;
+    data?: Record<string, unknown>;
+    error?: { status?: string; message?: string };
+  };
+  if (!response.ok) {
+    const centralStatus = String(payload.error?.status || '');
+    if (centralStatus === 'NOT_FOUND') {
+      throw new WorkspaceMemberResolutionError(404, 'CENTRAL_USER_NOT_FOUND', 'No Bakayise Central account matches that email or UID.');
+    }
+    if (centralStatus === 'FAILED_PRECONDITION' || centralStatus === 'ALREADY_EXISTS') {
+      throw new WorkspaceMemberResolutionError(409, 'CENTRAL_IDENTITY_CONFLICT', 'The Central account is not eligible for this Konnector workspace or has a conflicting identity link. No workspace access was changed.');
+    }
+    if (centralStatus === 'PERMISSION_DENIED' || centralStatus === 'UNAUTHENTICATED') {
+      throw new WorkspaceMemberResolutionError(403, 'CENTRAL_LOOKUP_FORBIDDEN', 'Bakayise Central could not authorize this workspace account lookup.');
+    }
+    throw new WorkspaceMemberResolutionError(503, 'CENTRAL_LOOKUP_FAILED', 'Bakayise Central could not verify the selected account. Try again.');
+  }
+
+  const identity = payload.result || payload.data;
+  if (!identity
+    || identity.identitySource !== 'bakayise-central'
+    || identity.emailVerified !== true
+    || typeof identity.centralUid !== 'string'
+    || typeof identity.productUid !== 'string'
+    || typeof identity.email !== 'string'
+    || typeof identity.displayName !== 'string') {
+    throw new WorkspaceMemberResolutionError(503, 'CENTRAL_LOOKUP_INVALID', 'Bakayise Central returned an invalid account confirmation. No workspace access was changed.');
+  }
+  return {
+    uid: identity.productUid,
+    centralUid: identity.centralUid,
+    email: identity.email,
+    displayName: identity.displayName,
+    emailVerified: true,
+    disabled: false,
+    identitySource: 'bakayise-central' as const,
+  };
+}
+
 app.get('/api/admin/meta-review/workspace-members', async (req, res) => {
   if (!await requirePlatformAdmin(req, res)) return;
   const workspace = await readCanonicalMetaReviewWorkspace();
@@ -232,19 +344,60 @@ app.post('/api/admin/meta-review/workspace-members', async (req, res) => {
     return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Enter a valid email or Firebase UID and choose a workspace role other than Owner.' } });
   }
 
-  let target;
+  let target: {
+    uid: string;
+    email?: string;
+    emailVerified?: boolean;
+    disabled?: boolean;
+    displayName?: string;
+    centralUid?: string;
+    identitySource?: 'bakayise-central';
+  };
+  let foundProductAuthUser = false;
+  const centralIdToken = String(req.body?.centralIdToken || '');
   try {
     target = identifier.kind === 'email'
       ? await getAuth().getUserByEmail(identifier.value)
       : await getAuth().getUser(identifier.value);
+    foundProductAuthUser = true;
   } catch (error) {
     if ((error as { code?: string })?.code === 'auth/user-not-found') {
-      return res.status(404).json({ error: { code: 'AUTH_USER_NOT_FOUND', message: 'No existing Konnector Firebase Authentication account matches that email or UID.' } });
+      try {
+        target = await resolveCentralWorkspaceMember(identifier.value, centralIdToken, actor);
+      } catch (resolutionError) {
+        if (resolutionError instanceof WorkspaceMemberResolutionError) {
+          return res.status(resolutionError.status).json({ error: { code: resolutionError.code, message: resolutionError.message } });
+        }
+        logger.error('Central-only workspace member resolution failed', { actorUid: actor.uid });
+        return res.status(503).json({ error: { code: 'CENTRAL_LOOKUP_FAILED', message: 'Bakayise Central could not verify the selected account. Try again.' } });
+      }
+    } else {
+      return res.status(503).json({ error: { code: 'AUTH_USER_LOOKUP_FAILED', message: 'Konnector could not verify the selected Firebase Authentication account. Try again.' } });
     }
-    return res.status(503).json({ error: { code: 'AUTH_USER_LOOKUP_FAILED', message: 'Konnector could not verify the selected Firebase Authentication account. Try again.' } });
   }
-  if (!isEligibleExistingAuthUser(target)) {
-    return res.status(409).json({ error: { code: 'AUTH_USER_NOT_VERIFIED', message: 'The existing Konnector account must have a verified email and be enabled before workspace access can be granted.' } });
+  if (foundProductAuthUser && !isEligibleExistingAuthUser(target)) {
+    if (!centralIdToken) {
+      return res.status(409).json({ error: { code: 'AUTH_USER_NOT_VERIFIED', message: 'The existing Konnector account must have a verified email and be enabled before workspace access can be granted.' } });
+    }
+    try {
+      target = await resolveCentralWorkspaceMember(identifier.value, centralIdToken, actor);
+      foundProductAuthUser = false;
+    } catch (resolutionError) {
+      if (resolutionError instanceof WorkspaceMemberResolutionError) {
+        // A broker-created product session may have no email on its product
+        // Auth record. If Central has no matching account, preserve the
+        // original product-account verification explanation.
+        if (resolutionError.code === 'CENTRAL_USER_NOT_FOUND') {
+          return res.status(409).json({ error: { code: 'AUTH_USER_NOT_VERIFIED', message: 'The existing Konnector account must have a verified email and be enabled before workspace access can be granted.' } });
+        }
+        return res.status(resolutionError.status).json({ error: { code: resolutionError.code, message: resolutionError.message } });
+      }
+      logger.error('Central-only workspace member resolution failed', { actorUid: actor.uid });
+      return res.status(503).json({ error: { code: 'CENTRAL_LOOKUP_FAILED', message: 'Bakayise Central could not verify the selected account. Try again.' } });
+    }
+  }
+  if (!foundProductAuthUser && (!target.email || target.emailVerified !== true || target.disabled === true)) {
+    return res.status(409).json({ error: { code: 'CENTRAL_USER_NOT_VERIFIED', message: 'The Bakayise Central account must be enabled and have a verified email before workspace access can be granted.' } });
   }
 
   const workspaceRef = db.doc(`workspaces/${CANONICAL_META_REVIEW_WORKSPACE_ID}`);
@@ -266,7 +419,7 @@ app.post('/api/admin/meta-review/workspace-members', async (req, res) => {
       const memberValue = {
         uid: target.uid,
         workspaceId: workspace.id,
-        displayName: String(target.displayName || target.email).slice(0, 120),
+        displayName: String(target.displayName || target.email || target.uid).slice(0, 120),
         email: target.email,
         role,
         updatedAt: timestamp,
@@ -281,14 +434,15 @@ app.post('/api/admin/meta-review/workspace-members', async (req, res) => {
         action,
         resourceType: 'workspace_member',
         resourceId: target.uid,
+        ...(target.centralUid ? { centralUid: target.centralUid, identitySource: 'bakayise-central' } : {}),
         summary: action === 'workspace.member.granted'
-          ? `Granted ${role} workspace access to Firebase user ${target.uid}.`
-          : `Changed workspace role for Firebase user ${target.uid} from ${String(previousRole)} to ${role}.`,
+          ? `Granted ${role} workspace access to ${target.identitySource === 'bakayise-central' ? 'Central identity' : 'Firebase user'} ${target.uid}.`
+          : `Changed workspace role for ${target.identitySource === 'bakayise-central' ? 'Central identity' : 'Firebase user'} ${target.uid} from ${String(previousRole)} to ${role}.`,
         createdAt: timestamp,
       });
-      return { action, member: { uid: target.uid, workspaceId: workspace.id, displayName: memberValue.displayName, email: target.email, role } };
+      return { action, member: { uid: target.uid, workspaceId: workspace.id, displayName: memberValue.displayName, email: target.email || null, role } };
     });
-    return res.json({ ...result, workspaceId: CANONICAL_META_REVIEW_WORKSPACE_ID });
+    return res.json({ ...result, workspaceId: CANONICAL_META_REVIEW_WORKSPACE_ID, identitySource: target.identitySource || 'konnector-auth' });
   } catch (error) {
     const code = error instanceof Error ? error.message : '';
     if (code === 'META_REVIEW_WORKSPACE_UNAVAILABLE') return res.status(404).json({ error: { code, message: 'The canonical Meta Review workspace is missing or inactive.' } });
@@ -760,8 +914,909 @@ async function requireWorkspaceDeveloper(req: Request, res: Response, workspaceI
     res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Workspace developer access is required.' } });
     return null;
   }
-  return { uid: user.uid, workspace: workspace.data() || {} };
+  return { uid: user.uid, email: typeof user.email === 'string' ? user.email : '', workspace: workspace.data() || {} };
 }
+
+const API_KEY_ALLOWED_SCOPES = new Set(['messages:write']);
+
+function makeApiKey(environment: 'test' | 'production') {
+  const raw = `kn_${environment === 'test' ? 'test' : 'live'}_${crypto.randomBytes(32).toString('base64url')}`;
+  return { raw, prefix: raw.slice(0, 16), hash: hashApiKey(raw) };
+}
+
+app.post('/api/api-keys', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+  const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : '';
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  const keyId = typeof body.keyId === 'string' ? body.keyId : `key_${crypto.randomUUID().replace(/-/g, '')}`;
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const environment = body.environment === 'production' ? 'production' : body.environment === 'test' ? 'test' : '';
+  const scopes = Array.isArray(body.scopes) ? body.scopes : [];
+  const expiresAt = typeof body.expiresAt === 'string' ? body.expiresAt : undefined;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(keyId) || name.length < 2 || name.length > 80 || !environment ||
+      scopes.length < 1 || scopes.length > API_KEY_ALLOWED_SCOPES.size ||
+      scopes.some((scope) => typeof scope !== 'string' || !API_KEY_ALLOWED_SCOPES.has(scope)) ||
+      (expiresAt !== undefined && (!Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now()))) {
+    return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'API key details are invalid.' } });
+  }
+  const key = makeApiKey(environment);
+  const keyRef = db.doc(`workspaces/${workspaceId}/api_keys/${keyId}`);
+  const credentialRef = db.doc(`workspaces/${workspaceId}/private_api_keys/${keyId}`);
+  const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomUUID().replace(/-/g, '')}`);
+  try {
+    await db.runTransaction(async (transaction) => {
+      const [existingPublic, existingPrivate] = await Promise.all([transaction.get(keyRef), transaction.get(credentialRef)]);
+      if (existingPublic.exists || existingPrivate.exists) throw Object.assign(new Error('API key ID exists'), { code: 'ALREADY_EXISTS' });
+      const timestamp = FieldValue.serverTimestamp();
+      transaction.create(keyRef, {
+        id: keyId, workspaceId, name, environment, keyPrefix: key.prefix,
+        scopes, status: 'active', ...(expiresAt ? { expiresAt } : {}), createdBy: access.uid,
+        createdAt: timestamp, updatedAt: timestamp,
+      });
+      transaction.create(credentialRef, {
+        id: keyId, keyId, workspaceId, name, keyHash: key.hash, scopes, status: 'active',
+        ...(expiresAt ? { expiresAt } : {}), createdAt: timestamp, updatedAt: timestamp,
+      });
+      transaction.create(auditRef, {
+        id: auditRef.id, workspaceId, actorUid: access.uid, actorName: `Workspace user ${access.uid}`,
+        action: 'api_key.created', resourceType: 'api_key', resourceId: keyId,
+        summary: `Created ${environment} API key "${name}"`, createdAt: timestamp,
+      });
+    });
+  } catch (error) {
+    if ((error as { code?: number | string })?.code === 6 || String((error as { code?: number | string })?.code) === 'ALREADY_EXISTS' || String(error).includes('ALREADY_EXISTS')) {
+      return res.status(409).json({ error: { code: 'API_KEY_ID_EXISTS', message: 'That API key identifier is already in use.' } });
+    }
+    throw error;
+  }
+  res.set('Cache-Control', 'no-store');
+  return res.status(201).json({ id: keyId, keyPrefix: key.prefix, fullKey: key.raw });
+});
+
+app.post('/api/api-keys/:keyId/rotate', async (req, res) => {
+  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : '';
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(req.params.keyId)) return res.status(400).json({ error: { code: 'INVALID_API_KEY_ID', message: 'API key ID is invalid.' } });
+  const keyRef = db.doc(`workspaces/${workspaceId}/api_keys/${req.params.keyId}`);
+  const credentialRef = db.doc(`workspaces/${workspaceId}/private_api_keys/${req.params.keyId}`);
+  const [current, credential] = await Promise.all([keyRef.get(), credentialRef.get()]);
+  if (!current.exists || current.get('workspaceId') !== workspaceId || (credential.exists && credential.get('workspaceId') !== workspaceId)) return res.status(404).json({ error: { code: 'API_KEY_NOT_FOUND', message: 'API key not found.' } });
+  const environment = current.get('environment') === 'production' ? 'production' : 'test';
+  const key = makeApiKey(environment);
+  const timestamp = FieldValue.serverTimestamp();
+  const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomUUID().replace(/-/g, '')}`);
+  await db.runTransaction(async (transaction) => {
+    const [currentInTransaction, credentialInTransaction] = await Promise.all([transaction.get(keyRef), transaction.get(credentialRef)]);
+    if (!currentInTransaction.exists || currentInTransaction.get('workspaceId') !== workspaceId) throw new Error('API_KEY_NOT_FOUND');
+    transaction.update(keyRef, { keyPrefix: key.prefix, status: 'active', updatedAt: timestamp });
+    transaction.set(credentialRef, {
+      id: req.params.keyId, keyId: req.params.keyId, workspaceId, name: String(currentInTransaction.get('name') || 'API key'),
+      keyHash: key.hash, scopes: currentInTransaction.get('scopes') || [], status: 'active',
+      ...(typeof currentInTransaction.get('expiresAt') === 'string' ? { expiresAt: currentInTransaction.get('expiresAt') } : {}),
+      createdAt: credentialInTransaction.get('createdAt') || timestamp, updatedAt: timestamp,
+    });
+    transaction.create(auditRef, {
+      id: auditRef.id, workspaceId, actorUid: access.uid, actorName: `Workspace user ${access.uid}`,
+      action: 'api_key.rotated', resourceType: 'api_key', resourceId: req.params.keyId,
+      summary: `Rotated API key "${String(currentInTransaction.get('name') || 'API key').slice(0, 80)}"`, createdAt: timestamp,
+    });
+  });
+  res.set('Cache-Control', 'no-store');
+  return res.json({ id: req.params.keyId, keyPrefix: key.prefix, fullKey: key.raw });
+});
+
+app.delete('/api/api-keys/:keyId', async (req, res) => {
+  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : '';
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(req.params.keyId)) return res.status(400).json({ error: { code: 'INVALID_API_KEY_ID', message: 'API key ID is invalid.' } });
+  const keyRef = db.doc(`workspaces/${workspaceId}/api_keys/${req.params.keyId}`);
+  const credentialRef = db.doc(`workspaces/${workspaceId}/private_api_keys/${req.params.keyId}`);
+  const [current, credential] = await Promise.all([keyRef.get(), credentialRef.get()]);
+  if (!current.exists || current.get('workspaceId') !== workspaceId || (credential.exists && credential.get('workspaceId') !== workspaceId)) return res.status(404).json({ error: { code: 'API_KEY_NOT_FOUND', message: 'API key not found.' } });
+  const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomUUID().replace(/-/g, '')}`);
+  await db.runTransaction(async (transaction) => {
+    const [currentInTransaction, credentialInTransaction] = await Promise.all([transaction.get(keyRef), transaction.get(credentialRef)]);
+    if (!currentInTransaction.exists || currentInTransaction.get('workspaceId') !== workspaceId) throw new Error('API_KEY_NOT_FOUND');
+    transaction.update(keyRef, { status: 'revoked', updatedAt: FieldValue.serverTimestamp() });
+    if (credentialInTransaction.exists) transaction.delete(credentialRef);
+    transaction.create(auditRef, {
+      id: auditRef.id, workspaceId, actorUid: access.uid, actorName: `Workspace user ${access.uid}`,
+      action: 'api_key.revoked', resourceType: 'api_key', resourceId: req.params.keyId,
+      summary: `Revoked API key "${String(currentInTransaction.get('name') || 'API key').slice(0, 80)}"`, createdAt: FieldValue.serverTimestamp(),
+    });
+  });
+  return res.json({ id: req.params.keyId, status: 'revoked' });
+});
+
+function monthKeyInSouthAfrica(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Africa/Johannesburg', year: 'numeric', month: '2-digit' }).formatToParts(date);
+  return `${parts.find((part) => part.type === 'year')?.value}-${parts.find((part) => part.type === 'month')?.value}`;
+}
+
+const BILLING_ACCOUNT_ID_PATTERN = /^bac_[a-f0-9]{24}$/;
+const PAYSTACK_CARD_VERIFICATION_CENTS = 100;
+const PAYSTACK_MINIMUM_CHARGE_CENTS = 100;
+
+function paymentMethodSummary(snapshot: FirebaseFirestore.QueryDocumentSnapshot) {
+  const data = snapshot.data();
+  return {
+    id: snapshot.id,
+    label: data.cardBrand ? `${String(data.cardBrand).slice(0, 32)} •••• ${String(data.last4 || '').slice(-4)}` : `Card •••• ${String(data.last4 || '').slice(-4)}`,
+    brand: String(data.cardBrand || ''),
+    last4: String(data.last4 || '').slice(-4),
+    expiryMonth: Number(data.expiryMonth || 0),
+    expiryYear: Number(data.expiryYear || 0),
+    role: String(data.role || 'secondary'),
+    status: String(data.status || 'inactive'),
+  };
+}
+
+async function billingAccountForWorkspace(workspaceId: string) {
+  const workspaceSnapshot = await db.doc(`workspaces/${workspaceId}`).get();
+  const accountId = String(workspaceSnapshot.get('billingAccountId') || '');
+  if (!BILLING_ACCOUNT_ID_PATTERN.test(accountId)) return { workspaceSnapshot, accountId: '', accountRef: null, accountSnapshot: null };
+  const accountRef = db.doc(`billing_accounts/${accountId}`);
+  const accountSnapshot = await accountRef.get();
+  return { workspaceSnapshot, accountId, accountRef, accountSnapshot };
+}
+
+async function requireActivePaygBilling(workspaceId: string, res: Response): Promise<boolean> {
+  const linked = await billingAccountForWorkspace(workspaceId);
+  if (!linked.workspaceSnapshot.exists || !linked.accountRef || !linked.accountSnapshot?.exists) {
+    res.status(402).json({ error: { code: 'PAYG_BILLING_REQUIRED', message: 'Enable PAYG billing for this workspace before sending WhatsApp messages.' } });
+    return false;
+  }
+  const account = linked.accountSnapshot.data() || {};
+  if (account.billingEnabled !== true || account.status !== 'active' || linked.workspaceSnapshot.get('billingStatus') !== 'active') {
+    const pastDue = account.status === 'past_due' || linked.workspaceSnapshot.get('billingStatus') === 'past_due';
+    res.status(402).json({ error: {
+      code: pastDue ? 'PAYG_BILLING_PAST_DUE' : 'PAYG_CARD_REQUIRED',
+      message: pastDue ? 'PAYG billing is past due. Update the payment method before sending WhatsApp messages.' : 'Add and verify a payment card to enable PAYG messaging.',
+    } });
+    return false;
+  }
+  return true;
+}
+
+async function linkedBillingWorkspaces(accountId: string) {
+  const collectionPath = billingAccountWorkspaceCollectionPath(accountId);
+  if (!collectionPath) return [];
+  const snapshot = await db.collection(collectionPath).get();
+  return Promise.all(snapshot.docs.map(async (link) => {
+    const workspaceId = String(link.get('workspaceId') || link.id);
+    const workspaceSnapshot = await db.doc(`workspaces/${workspaceId}`).get();
+    return {
+      workspaceId,
+      name: String(workspaceSnapshot.get('name') || 'Workspace'),
+      linkedAt: link.get('linkedAt') || null,
+      exists: workspaceSnapshot.exists,
+    };
+  }));
+}
+
+async function loadAccountBillingSummary(accountId: string, fallbackWorkspaceId: string) {
+  const window = monthWindowInSouthAfrica(new Date());
+  const links = await linkedBillingWorkspaces(accountId);
+  const billableLinks = links.filter((link) => link.exists);
+  const usageLinks = billableLinks.length
+    ? billableLinks
+    : accountId ? [] : [{ workspaceId: fallbackWorkspaceId, name: '', linkedAt: null, exists: true }];
+  const usages = await Promise.all(usageLinks.map(async (link) => {
+    const linkedAtMs = timestampMillis(link.linkedAt);
+    const start = linkedAtMs === null ? window.start : new Date(Math.max(window.start.getTime(), linkedAtMs));
+    const base = db.collectionGroup('messages')
+      .where('workspaceId', '==', link.workspaceId)
+      .where('createdAt', '>=', start)
+      .where('createdAt', '<', window.end)
+      .orderBy('createdAt', 'asc');
+    const records: Array<{ documentId: string; data: Record<string, unknown> }> = [];
+    let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+    let pageSnapshot: FirebaseFirestore.QuerySnapshot;
+    do {
+      let page = base.limit(1000);
+      if (cursor) page = page.startAfter(cursor) as typeof page;
+      pageSnapshot = await page.get();
+      for (const message of pageSnapshot.docs) {
+        cursor = message;
+        records.push({ documentId: message.id, data: message.data() });
+      }
+    } while (pageSnapshot.size === 1000);
+    return summarizeBillableMessages(records, window, linkedAtMs === null ? undefined : new Date(linkedAtMs));
+  }));
+  const currentMonth = usages.reduce((total, usage) => ({
+    month: window.month,
+    inboundMessages: total.inboundMessages + usage.inboundMessages,
+    outboundMessages: total.outboundMessages + usage.outboundMessages,
+    amountCents: total.amountCents + usage.amountCents,
+    status: 'projected',
+  }), { month: window.month, inboundMessages: 0, outboundMessages: 0, amountCents: 0, status: 'projected' });
+  const invoiceSnapshots = accountId
+    ? await db.collection(`billing_accounts/${accountId}/invoices`).orderBy('month', 'desc').get()
+    : null;
+  const months = new Map<string, { month: string; inboundMessages: number; outboundMessages: number; amountCents: number; status: string }>();
+  for (const invoice of invoiceSnapshots?.docs || []) {
+    const data = invoice.data();
+    const month = String(data.month || invoice.id);
+    if (month === window.month) continue;
+    months.set(month, {
+      month,
+      inboundMessages: Number(data.inboundMessages || 0),
+      outboundMessages: Number(data.outboundMessages || 0),
+      amountCents: Number(data.amountCents || 0),
+      status: String(data.status || 'unpaid'),
+    });
+  }
+  months.set(window.month, currentMonth);
+  const outstanding = summarizeOutstandingInvoices([...months.values()]);
+  const unpaidTotal = [...months.values()].reduce((total, month) => total + (month.status === 'paid' || month.status === 'projected' ? 0 : month.amountCents), 0);
+  const totalDueCents = unpaidTotal + currentMonth.amountCents;
+  return { currentMonth, months: [...months.values()].sort((left, right) => right.month.localeCompare(left.month)), totalDueCents, outstandingAmountCents: outstanding.amountCents, outstandingInvoiceMonths: outstanding.months, linkedWorkspaces: links.filter((link) => link.exists) };
+}
+
+app.get('/api/workspaces/:workspaceId/billing/accounts', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const [accounts, currentWorkspace] = await Promise.all([
+    db.collection('billing_accounts').where('ownerUid', '==', access.uid).get(),
+    db.doc(`workspaces/${workspaceId}`).get(),
+  ]);
+  const items = await Promise.all(accounts.docs.map(async (account) => {
+    const data = account.data();
+    const linkedWorkspaces = await Promise.all((await linkedBillingWorkspaces(account.id)).filter((item) => item.exists).map(async (item) => {
+      const member = await db.doc(`workspaces/${item.workspaceId}/members/${access.uid}`).get();
+      return { ...item, canManageWorkspace: ['Owner', 'Administrator'].includes(String(member.get('role') || '')) };
+    }));
+    return {
+      id: account.id,
+      name: String(data.name || 'Billing account'),
+      status: String(data.status || 'setup_required'),
+      billingEnabled: data.billingEnabled === true,
+      workspaces: linkedWorkspaces,
+    };
+  }));
+  return res.json({ currentAccountId: String(currentWorkspace.get('billingAccountId') || ''), accounts: items });
+});
+
+app.get('/api/workspaces/:workspaceId/billing/summary', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const requestedAccountId = typeof req.query.accountId === 'string' ? req.query.accountId : '';
+  let { accountId, accountRef, accountSnapshot } = await billingAccountForWorkspace(workspaceId);
+  if (requestedAccountId) {
+    if (!BILLING_ACCOUNT_ID_PATTERN.test(requestedAccountId)) return res.status(400).json({ error: { code: 'BILLING_ACCOUNT_ID_INVALID', message: 'Billing account ID is invalid.' } });
+    const selectedAccountRef = db.doc(`billing_accounts/${requestedAccountId}`);
+    const selectedAccount = await selectedAccountRef.get();
+    if (!selectedAccount.exists) return res.status(404).json({ error: { code: 'BILLING_ACCOUNT_NOT_FOUND', message: 'Billing account not found.' } });
+    if (selectedAccount.get('ownerUid') !== access.uid) return res.status(403).json({ error: { code: 'BILLING_ACCOUNT_OWNER_REQUIRED', message: 'Only the billing account owner can view its billing details.' } });
+    accountId = requestedAccountId;
+    accountRef = selectedAccountRef;
+    accountSnapshot = selectedAccount;
+  }
+  const summary = await loadAccountBillingSummary(accountId, workspaceId);
+  const currentWindow = monthWindowInSouthAfrica(new Date());
+  const currentMonth = summary.currentMonth.month === currentWindow.month
+    ? summary.currentMonth
+    : { month: currentWindow.month, inboundMessages: 0, outboundMessages: 0, amountCents: 0, status: 'projected' };
+  const [methodSnapshot, linkedWorkspaces] = accountRef && accountSnapshot?.exists
+    ? await Promise.all([
+      accountRef.collection('payment_methods').where('status', '==', 'active').get(),
+      Promise.resolve(summary.linkedWorkspaces),
+    ])
+    : [null, [] as Awaited<typeof summary.linkedWorkspaces>];
+  const workspaces = await Promise.all(linkedWorkspaces.map(async (item) => {
+    const member = await db.doc(`workspaces/${item.workspaceId}/members/${access.uid}`).get();
+    return { ...item, canManageWorkspace: ['Owner', 'Administrator'].includes(String(member.get('role') || '')) };
+  }));
+  const accountData = accountSnapshot?.data() || {};
+  return res.json({
+    currency: 'ZAR', rates: PAYG_MESSAGE_RATES_CENTS, currentMonth,
+    totalDueCents: summary.totalDueCents,
+    outstandingAmountCents: summary.outstandingAmountCents,
+    months: summary.months,
+    paymentCollectionEnabled: Boolean(await getRuntimeSecret('PAYSTACK_SECRET_KEY')),
+    workspaceBillingStatus: accountSnapshot?.exists
+      ? String(accountId === String(access.workspace.billingAccountId || '') ? access.workspace.billingStatus || accountData.status || 'setup_required' : accountData.status || 'setup_required')
+      : String(access.workspace.billingStatus || 'setup_required'),
+    billingAccount: accountSnapshot?.exists ? {
+      id: accountId,
+      name: String(accountData.name || 'Billing account'),
+      status: String(accountData.status || 'setup_required'),
+      billingEnabled: accountData.billingEnabled === true,
+      paymentMethods: methodSnapshot?.docs.map(paymentMethodSummary) || [],
+      workspaces,
+      canManageAccount: accountData.ownerUid === access.uid,
+    } : null,
+  });
+});
+
+app.post('/api/workspaces/:workspaceId/billing/accounts', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (name.length < 2 || name.length > 100) return res.status(400).json({ error: { code: 'BILLING_ACCOUNT_NAME_INVALID', message: 'Enter a billing account name between 2 and 100 characters.' } });
+  const accountId = `bac_${crypto.randomBytes(12).toString('hex')}`;
+  const accountRef = db.doc(`billing_accounts/${accountId}`);
+  const workspaceRef = db.doc(`workspaces/${workspaceId}`);
+  const linkRef = accountRef.collection('workspaces').doc(workspaceId);
+  const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomBytes(12).toString('hex')}`);
+  try {
+    await db.runTransaction(async (transaction) => {
+      const workspace = await transaction.get(workspaceRef);
+      if (!workspace.exists) throw new Error('WORKSPACE_NOT_FOUND');
+      const existingAccountId = String(workspace.get('billingAccountId') || '');
+      const timestamp = FieldValue.serverTimestamp();
+      transaction.create(accountRef, {
+        id: accountId, name, ownerUid: access.uid, currency: 'ZAR', cycle: 'monthly',
+        status: 'setup_required', billingEnabled: false, primaryPaymentMethodId: '', secondaryPaymentMethodId: '',
+        createdAt: timestamp, updatedAt: timestamp,
+      });
+      if (!existingAccountId) {
+        transaction.create(linkRef, { workspaceId, linkedAt: timestamp, linkedByUid: access.uid });
+        transaction.update(workspaceRef, { billingAccountId: accountId, billingStatus: 'setup_required', updatedAt: timestamp });
+      }
+      transaction.create(auditRef, {
+        id: auditRef.id, workspaceId, actorUid: access.uid, actorName: `Workspace user ${access.uid}`,
+        action: 'billing.account_created', resourceType: 'billing_account', resourceId: accountId,
+        summary: `Created PAYG billing account ${name.slice(0, 80)}`, createdAt: timestamp,
+      });
+    });
+    return res.status(201).json({ id: accountId, name, status: 'setup_required', attachedWorkspaceId: (await workspaceRef.get()).get('billingAccountId') === accountId ? workspaceId : null });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    if (message === 'WORKSPACE_ALREADY_LINKED') return res.status(409).json({ error: { code: 'WORKSPACE_ALREADY_BILLED', message: 'This workspace already belongs to a billing account.' } });
+    if (message === 'WORKSPACE_NOT_FOUND') return res.status(404).json({ error: { code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found.' } });
+    logger.error('Could not create PAYG billing account', { workspaceId, actorUid: access.uid });
+    return res.status(500).json({ error: { code: 'BILLING_ACCOUNT_CREATE_FAILED', message: 'Billing account could not be created. Try again.' } });
+  }
+});
+
+async function requireBillingUser(req: Request, res: Response) {
+  const bearer = req.header('authorization') || '';
+  if (!bearer.startsWith('Bearer ')) {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } });
+    return null;
+  }
+  try {
+    const user = await getAuth().verifyIdToken(bearer.slice(7).trim(), true);
+    if (user.email_verified !== true || typeof user.email !== 'string' || !user.email.includes('@')) {
+      res.status(403).json({ error: { code: 'VERIFIED_EMAIL_REQUIRED', message: 'A verified email address is required for billing.' } });
+      return null;
+    }
+    return { uid: user.uid, email: user.email };
+  } catch {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } });
+    return null;
+  }
+}
+
+async function requireBillingAccountOwner(accountId: string, uid: string, res: Response) {
+  if (!BILLING_ACCOUNT_ID_PATTERN.test(accountId)) {
+    res.status(400).json({ error: { code: 'BILLING_ACCOUNT_ID_INVALID', message: 'Billing account ID is invalid.' } });
+    return null;
+  }
+  const accountRef = db.doc(`billing_accounts/${accountId}`);
+  const accountSnapshot = await accountRef.get();
+  if (!accountSnapshot.exists) {
+    res.status(404).json({ error: { code: 'BILLING_ACCOUNT_NOT_FOUND', message: 'Billing account not found.' } });
+    return null;
+  }
+  if (accountSnapshot.get('ownerUid') !== uid) {
+    res.status(403).json({ error: { code: 'BILLING_ACCOUNT_OWNER_REQUIRED', message: 'Only the billing account owner can change payment methods or move billed workspaces.' } });
+    return null;
+  }
+  return { accountRef, accountSnapshot };
+}
+
+function allowedBillingCallbackOrigin(origin: string): string | null {
+  try {
+    const url = new URL(origin);
+    const allowedHosts = new Set([
+      'konnector.bakayise.com', 'admin.konnector.bakayise.com',
+      'bakayise-konnector.web.app', 'bakayise-konnector.firebaseapp.com',
+      'bakayise-konnector-admin.web.app', 'bakayise-konnector-admin.firebaseapp.com',
+    ]);
+    return url.protocol === 'https:' && url.origin === origin && allowedHosts.has(url.hostname) ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+app.post('/api/workspaces/:workspaceId/billing/outstanding-checkout', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = String(access.workspace.billingAccountId || '');
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const secretKey = await getRuntimeSecret('PAYSTACK_SECRET_KEY');
+  if (!secretKey) return res.status(503).json({ error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE', message: 'Paystack payment setup is not configured yet.' } });
+  const origin = allowedBillingCallbackOrigin(req.get('origin') || '');
+  if (!origin) return res.status(400).json({ error: { code: 'BILLING_CALLBACK_ORIGIN_INVALID', message: 'Billing checkout must start from an authorized Konnector website.' } });
+
+  const summary = await loadAccountBillingSummary(accountId, workspaceId);
+  if (summary.outstandingAmountCents <= 0 || summary.outstandingInvoiceMonths.length === 0) {
+    return res.status(409).json({ error: { code: 'NO_OUTSTANDING_BALANCE', message: 'There is no invoiced outstanding balance to pay. The current month estimate is not due yet.' } });
+  }
+  if (summary.outstandingAmountCents < PAYSTACK_MINIMUM_CHARGE_CENTS) {
+    return res.status(409).json({ error: { code: 'OUTSTANDING_BALANCE_BELOW_MINIMUM', message: 'Paystack requires a minimum payment of R1.00. This smaller balance will carry forward until it reaches the minimum.' } });
+  }
+  const reference = `konnector_${crypto.randomBytes(12).toString('hex')}`;
+  const transactionRef = db.doc(`paystack_transactions/${reference}`);
+  try {
+    await transactionRef.create({
+      reference, purpose: 'outstanding_balance', status: 'initializing', accountId, workspaceId,
+      ownerUid: access.uid, amountCents: summary.outstandingAmountCents, currency: 'ZAR',
+      invoiceMonths: summary.outstandingInvoiceMonths, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+    });
+  } catch {
+    logger.warn('Outstanding Paystack checkout reservation failed', { workspaceId, actorUid: access.uid });
+    return res.status(500).json({ error: { code: 'PAYMENT_SETUP_FAILED', message: 'Outstanding balance checkout could not be started. Try again.' } });
+  }
+
+  try {
+    const callbackUrl = new URL('/billing', origin);
+    callbackUrl.searchParams.set('paystack', 'verify_balance');
+    callbackUrl.searchParams.set('workspaceId', workspaceId);
+    const result = await paystackRequest(secretKey, 'transaction/initialize', {
+      body: {
+        email: access.email,
+        amount: summary.outstandingAmountCents,
+        currency: 'ZAR',
+        reference,
+        callback_url: callbackUrl.toString(),
+        metadata: { purpose: 'konnector_outstanding_balance', billingAccountId: accountId, workspaceId, invoiceMonths: summary.outstandingInvoiceMonths },
+      },
+    });
+    const authorizationUrl = typeof result.authorization_url === 'string' ? result.authorization_url : '';
+    let checkout: URL;
+    try { checkout = new URL(authorizationUrl); } catch { checkout = new URL('about:blank'); }
+    if (checkout.protocol !== 'https:' || checkout.hostname !== 'checkout.paystack.com') throw new Error('PAYSTACK_CHECKOUT_URL_INVALID');
+    await transactionRef.update({ status: 'pending', updatedAt: FieldValue.serverTimestamp() });
+    return res.status(201).json({ authorizationUrl, reference, amountCents: summary.outstandingAmountCents });
+  } catch (error) {
+    await transactionRef.set({ status: 'setup_failed', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    logger.warn('Outstanding Paystack checkout initialization failed', {
+      workspaceId, actorUid: access.uid,
+      httpStatus: error instanceof PaystackRequestError ? error.httpStatus : null,
+    });
+    return res.status(502).json({ error: { code: 'PAYMENT_SETUP_FAILED', message: 'Paystack could not start the outstanding balance payment.' } });
+  }
+});
+
+async function setLinkedWorkspaceBillingState(accountId: string, status: 'active' | 'past_due' | 'setup_required' | 'suspended') {
+  const links = await db.collection(`billing_accounts/${accountId}/workspaces`).get();
+  for (let offset = 0; offset < links.docs.length; offset += 450) {
+    const batch = db.batch();
+    for (const link of links.docs.slice(offset, offset + 450)) {
+      const workspaceId = String(link.get('workspaceId') || link.id);
+      batch.set(db.doc(`workspaces/${workspaceId}`), {
+        billingStatus: status,
+        billingAccountId: accountId,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+    }
+    await batch.commit();
+  }
+}
+
+app.post('/api/workspaces/:workspaceId/billing/payment-methods', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = String(access.workspace.billingAccountId || '');
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const secretKey = await getRuntimeSecret('PAYSTACK_SECRET_KEY');
+  if (!secretKey) return res.status(503).json({ error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE', message: 'Paystack payment setup is not configured yet.' } });
+  const origin = allowedBillingCallbackOrigin(req.get('origin') || '');
+  if (!origin) return res.status(400).json({ error: { code: 'BILLING_CALLBACK_ORIGIN_INVALID', message: 'Billing setup must start from an authorized Konnector website.' } });
+  const activeAndPending = await owned.accountRef.collection('payment_methods')
+    .where('status', 'in', ['active', 'pending']).limit(3).get();
+  if (activeAndPending.size >= 2) return res.status(409).json({ error: { code: 'PAYMENT_METHOD_LIMIT', message: 'A billing account can keep one primary card and one backup card.' } });
+
+  const reference = `konnector_${crypto.randomBytes(12).toString('hex')}`;
+  const methodId = `pm_${reference.slice('konnector_'.length)}`;
+  const transactionRef = db.doc(`paystack_transactions/${reference}`);
+  const methodRef = owned.accountRef.collection('payment_methods').doc(methodId);
+  try {
+    await db.runTransaction(async (transaction) => {
+      const [account, methods] = await Promise.all([
+        transaction.get(owned.accountRef),
+        transaction.get(owned.accountRef.collection('payment_methods').where('status', 'in', ['active', 'pending']).limit(3)),
+      ]);
+      if (!account.exists || account.get('ownerUid') !== access.uid) throw new Error('BILLING_ACCOUNT_OWNER_REQUIRED');
+      if (methods.size >= 2) throw new Error('PAYMENT_METHOD_LIMIT');
+      const timestamp = FieldValue.serverTimestamp();
+      transaction.create(methodRef, { id: methodId, accountId, status: 'pending', role: '', createdAt: timestamp, updatedAt: timestamp });
+      transaction.create(transactionRef, {
+        reference, purpose: 'card_verification', status: 'initializing', accountId, workspaceId,
+        ownerUid: access.uid, methodId, amountCents: PAYSTACK_CARD_VERIFICATION_CENTS, currency: 'ZAR',
+        createdAt: timestamp, updatedAt: timestamp,
+      });
+    });
+  } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'PAYMENT_METHOD_LIMIT') return res.status(409).json({ error: { code, message: 'A billing account can keep one primary card and one backup card.' } });
+    if (code === 'BILLING_ACCOUNT_OWNER_REQUIRED') return res.status(403).json({ error: { code, message: 'Only the billing account owner can add a payment method.' } });
+    logger.error('Paystack card setup reservation failed', { workspaceId, actorUid: access.uid });
+    return res.status(500).json({ error: { code: 'PAYMENT_SETUP_FAILED', message: 'Card setup could not be started. Try again.' } });
+  }
+
+  try {
+    const callbackUrl = new URL('/billing', origin);
+    callbackUrl.searchParams.set('paystack', 'verify');
+    callbackUrl.searchParams.set('workspaceId', workspaceId);
+    const result = await paystackRequest(secretKey, 'transaction/initialize', {
+      body: {
+        email: access.email,
+        amount: PAYSTACK_CARD_VERIFICATION_CENTS,
+        currency: 'ZAR',
+        reference,
+        callback_url: callbackUrl.toString(),
+        metadata: { purpose: 'konnector_card_verification', billingAccountId: accountId, workspaceId },
+      },
+    });
+    const authorizationUrl = typeof result.authorization_url === 'string' ? result.authorization_url : '';
+    let checkout: URL;
+    try { checkout = new URL(authorizationUrl); } catch { checkout = new URL('about:blank'); }
+    if (checkout.protocol !== 'https:' || checkout.hostname !== 'checkout.paystack.com') throw new Error('PAYSTACK_CHECKOUT_URL_INVALID');
+    await transactionRef.update({ status: 'pending', updatedAt: FieldValue.serverTimestamp() });
+    return res.status(201).json({ authorizationUrl, reference });
+  } catch (error) {
+    await Promise.all([
+      transactionRef.set({ status: 'setup_failed', updatedAt: FieldValue.serverTimestamp() }, { merge: true }),
+      methodRef.set({ status: 'setup_failed', updatedAt: FieldValue.serverTimestamp() }, { merge: true }),
+    ]);
+    logger.warn('Paystack card setup initialization failed', {
+      workspaceId, actorUid: access.uid,
+      httpStatus: error instanceof PaystackRequestError ? error.httpStatus : null,
+    });
+    return res.status(502).json({ error: { code: 'PAYMENT_SETUP_FAILED', message: 'Paystack could not start card verification. No workspace billing change was made.' } });
+  }
+});
+
+app.post('/api/billing/paystack/verify', async (req, res) => {
+  const user = await requireBillingUser(req, res);
+  if (!user) return;
+  const reference = typeof req.body?.reference === 'string' ? req.body.reference : '';
+  if (!/^konnector_[a-f0-9]{24}$/.test(reference)) return res.status(400).json({ error: { code: 'PAYMENT_REFERENCE_INVALID', message: 'Paystack reference is invalid.' } });
+  const transactionRef = db.doc(`paystack_transactions/${reference}`);
+  const transactionSnapshot = await transactionRef.get();
+  if (!transactionSnapshot.exists || transactionSnapshot.get('ownerUid') !== user.uid) {
+    return res.status(404).json({ error: { code: 'PAYMENT_REFERENCE_NOT_FOUND', message: 'Payment was not found for this account.' } });
+  }
+  const transactionData = transactionSnapshot.data() || {};
+  if (transactionData.purpose === 'outstanding_balance') {
+    if (transactionData.status === 'completed') return res.json({ status: 'active', message: 'Outstanding balance payment was already applied.' });
+    if (transactionData.status !== 'pending') return res.status(409).json({ error: { code: 'PAYMENT_NOT_READY', message: 'This outstanding payment cannot be verified. Start a new payment from Billing.' } });
+    const expectedAmount = Number(transactionData.amountCents);
+    const accountId = String(transactionData.accountId || '');
+    const workspaceId = String(transactionData.workspaceId || '');
+    const rawInvoiceMonths: unknown[] = Array.isArray(transactionData.invoiceMonths) ? transactionData.invoiceMonths : [];
+    const invoiceMonths = [...new Set(rawInvoiceMonths.filter((month): month is string => typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month)))].slice(0, 240);
+    if (!BILLING_ACCOUNT_ID_PATTERN.test(accountId) || !/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId) || transactionData.currency !== 'ZAR'
+      || !Number.isSafeInteger(expectedAmount) || expectedAmount <= 0 || invoiceMonths.length === 0
+      || invoiceMonths.length !== rawInvoiceMonths.length) {
+      return res.status(409).json({ error: { code: 'PAYMENT_RECORD_INVALID', message: 'The outstanding payment record could not be verified. Contact support before paying again.' } });
+    }
+    const secretKey = await getRuntimeSecret('PAYSTACK_SECRET_KEY');
+    if (!secretKey) return res.status(503).json({ error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE', message: 'Paystack payment setup is not configured yet.' } });
+    let verified: Record<string, unknown>;
+    try {
+      verified = await paystackRequest(secretKey, `transaction/verify/${encodeURIComponent(reference)}`);
+    } catch (error) {
+      logger.warn('Paystack outstanding payment verification failed', { reference, httpStatus: error instanceof PaystackRequestError ? error.httpStatus : null });
+      return res.status(502).json({ error: { code: 'PAYMENT_VERIFICATION_FAILED', message: 'Paystack could not confirm this payment. Try again shortly.' } });
+    }
+    if (!isSuccessfulPaystackCharge(verified, expectedAmount, reference)) {
+      if (verified.status === 'failed' || verified.status === 'abandoned') {
+        await transactionRef.set({ status: 'failed', providerStatus: String(verified.status), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        return res.status(402).json({ error: { code: 'OUTSTANDING_PAYMENT_FAILED', message: 'Paystack did not complete the payment. Your outstanding balance remains due.' } });
+      }
+      if (verified.status === 'success') return res.status(409).json({ error: { code: 'PAYMENT_DETAILS_MISMATCH', message: 'Paystack reported a successful payment with different amount or currency details. Contact support before paying again.' } });
+      return res.status(202).json({ status: 'pending', message: 'Paystack has not confirmed the payment yet. Refresh Billing shortly.' });
+    }
+    const customer = verified.customer && typeof verified.customer === 'object' ? verified.customer as Record<string, unknown> : {};
+    if (typeof customer.email === 'string' && customer.email.trim().toLowerCase() !== user.email.trim().toLowerCase()) {
+      return res.status(403).json({ error: { code: 'PAYMENT_CUSTOMER_MISMATCH', message: 'The Paystack payment email does not match the signed-in billing account.' } });
+    }
+    const accountRef = db.doc(`billing_accounts/${accountId}`);
+    const account = await accountRef.get();
+    if (!account.exists || account.get('ownerUid') !== user.uid) return res.status(403).json({ error: { code: 'BILLING_ACCOUNT_OWNER_REQUIRED', message: 'The signed-in user no longer owns this billing account.' } });
+    try {
+      await settleBillingInvoices(accountRef, `manual_${reference}`, invoiceMonths, reference, expectedAmount);
+      const refreshedSummary = await loadAccountBillingSummary(accountId, workspaceId);
+      const nextStatus = refreshedSummary.outstandingAmountCents > 0 ? 'past_due' : 'active';
+      await markBillingAccountState(accountId, nextStatus);
+      const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${reference}`);
+      await auditRef.set({
+        id: auditRef.id, workspaceId, actorUid: user.uid, actorName: `Workspace user ${user.uid}`,
+        action: 'billing.outstanding_balance_paid', resourceType: 'billing_account', resourceId: accountId,
+        summary: `Paid ${invoiceMonths.length} outstanding PAYG invoice${invoiceMonths.length === 1 ? '' : 's'} through Paystack.`,
+        amountCents: expectedAmount, currency: 'ZAR', createdAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      await transactionRef.set({ status: 'completed', providerStatus: 'success', completedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      return res.json({ status: nextStatus, message: nextStatus === 'active' ? 'Outstanding balance paid. PAYG messaging is active again.' : 'Payment was recorded. Some invoices remain unpaid.' });
+    } catch {
+      logger.error('Verified outstanding Paystack payment could not be applied', { reference, workspaceId, actorUid: user.uid });
+      return res.status(503).json({ error: { code: 'PAYMENT_SETTLEMENT_FAILED', message: 'Paystack confirmed the charge, but Konnector could not finish applying it. Do not pay again; contact support.' } });
+    }
+  }
+  if (transactionData.purpose !== 'card_verification') {
+    return res.status(404).json({ error: { code: 'PAYMENT_REFERENCE_NOT_FOUND', message: 'Payment was not found for this account.' } });
+  }
+  if (transactionData.status === 'completed') return res.json({ status: 'active', message: 'Payment method is ready for PAYG billing.' });
+  if (transactionData.status === 'refund_requested') return res.status(202).json({ status: 'pending', message: 'The card was verified; its R1 verification refund is being processed.' });
+  if (transactionData.status === 'refund_uncertain') return res.status(409).json({ error: { code: 'VERIFICATION_REFUND_REVIEW_REQUIRED', message: 'Paystack accepted or timed out during the R1 refund request. Contact support before retrying this card setup.' } });
+  if (transactionData.status !== 'pending') return res.status(409).json({ error: { code: 'PAYMENT_NOT_READY', message: 'This card verification cannot be completed. Start card setup again.' } });
+
+  const secretKey = await getRuntimeSecret('PAYSTACK_SECRET_KEY');
+  if (!secretKey) return res.status(503).json({ error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE', message: 'Paystack payment setup is not configured yet.' } });
+  let verified: Record<string, unknown>;
+  try {
+    verified = await paystackRequest(secretKey, `transaction/verify/${encodeURIComponent(reference)}`);
+  } catch (error) {
+    logger.warn('Paystack transaction verification failed', { reference, httpStatus: error instanceof PaystackRequestError ? error.httpStatus : null });
+    return res.status(502).json({ error: { code: 'PAYMENT_VERIFICATION_FAILED', message: 'Paystack could not confirm the card charge. Try again shortly.' } });
+  }
+  if (verified.status !== 'success' || Number(verified.amount) !== PAYSTACK_CARD_VERIFICATION_CENTS || verified.currency !== 'ZAR' || verified.reference !== reference) {
+    return res.status(402).json({ error: { code: 'CARD_VERIFICATION_NOT_SUCCESSFUL', message: 'Paystack has not confirmed the R1 card verification charge.' } });
+  }
+  const customer = verified.customer && typeof verified.customer === 'object' ? verified.customer as Record<string, unknown> : {};
+  if (typeof customer.email === 'string' && customer.email.trim().toLowerCase() !== user.email.trim().toLowerCase()) {
+    return res.status(403).json({ error: { code: 'PAYMENT_CUSTOMER_MISMATCH', message: 'The verified payment email does not match the signed-in billing account.' } });
+  }
+  const authorization = verified.authorization && typeof verified.authorization === 'object' ? verified.authorization as Record<string, unknown> : {};
+  const authorizationCode = typeof authorization.authorization_code === 'string' ? authorization.authorization_code : '';
+  const last4 = typeof authorization.last4 === 'string' ? authorization.last4 : '';
+  if (authorization.reusable !== true || !authorizationCode || !/^\d{4}$/.test(last4)) {
+    await transactionRef.set({ status: 'not_reusable', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return res.status(422).json({ error: { code: 'CARD_NOT_REUSABLE', message: 'Paystack did not return a reusable card authorization. Try a different card.' } });
+  }
+
+  try {
+    let refundClaimed = false;
+    await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(transactionRef);
+      if (!current.exists || current.get('ownerUid') !== user.uid) throw new Error('PAYMENT_REFERENCE_NOT_FOUND');
+      if (current.get('status') === 'completed' || current.get('status') === 'refund_requested') return;
+      if (current.get('status') !== 'pending') throw new Error('PAYMENT_NOT_READY');
+      transaction.update(transactionRef, {
+        status: 'refund_requested', refundRequestStartedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+        cardBrand: String(authorization.brand || '').slice(0, 32), last4,
+        expiryMonth: Number(authorization.exp_month || 0), expiryYear: Number(authorization.exp_year || 0),
+      });
+      refundClaimed = true;
+    });
+    if (!refundClaimed) {
+      const latest = await transactionRef.get();
+      if (latest.get('status') === 'completed') return res.json({ status: 'active', message: 'Payment method is ready for PAYG billing.' });
+      if (latest.get('status') === 'refund_requested') return res.status(202).json({ status: 'pending', message: 'The card was verified; its R1 verification refund is being processed.' });
+      return res.status(409).json({ error: { code: 'PAYMENT_NOT_READY', message: 'This card verification is already being processed or cannot be completed.' } });
+    }
+  } catch {
+    const latest = await transactionRef.get();
+    if (latest.get('status') === 'completed') return res.json({ status: 'active', message: 'Payment method is ready for PAYG billing.' });
+    if (latest.get('status') === 'refund_requested') return res.status(202).json({ status: 'pending', message: 'The card was verified; its R1 verification refund is being processed.' });
+    return res.status(409).json({ error: { code: 'PAYMENT_NOT_READY', message: 'This card verification is already being processed or cannot be completed.' } });
+  }
+
+  try {
+    const refund = await paystackRequest(secretKey, 'refund', {
+      body: { transaction: reference, amount: PAYSTACK_CARD_VERIFICATION_CENTS, currency: 'ZAR', customer_note: 'Konnector PAYG card verification refund' },
+    });
+    const accountId = String(transactionData.accountId || '');
+    const methodId = String(transactionData.methodId || '');
+    const accountRef = db.doc(`billing_accounts/${accountId}`);
+    const methodRef = accountRef.collection('payment_methods').doc(methodId);
+    const auditRef = db.doc(`workspaces/${String(transactionData.workspaceId)}/audit_logs/${crypto.randomBytes(12).toString('hex')}`);
+    await db.runTransaction(async (transaction) => {
+      const [account, method, currentPayment] = await Promise.all([
+        transaction.get(accountRef), transaction.get(methodRef), transaction.get(transactionRef),
+      ]);
+      if (!account.exists || account.get('ownerUid') !== user.uid || !method.exists || currentPayment.get('status') !== 'refund_requested') throw new Error('BILLING_SETUP_STATE_CHANGED');
+      const primaryMethodId = String(account.get('primaryPaymentMethodId') || '');
+      const secondaryMethodId = String(account.get('secondaryPaymentMethodId') || '');
+      const role = primaryMethodId ? (secondaryMethodId ? '' : 'secondary') : 'primary';
+      if (!role) throw new Error('PAYMENT_METHOD_LIMIT');
+      const nextPrimary = role === 'primary' ? methodId : primaryMethodId;
+      const nextSecondary = role === 'secondary' ? methodId : secondaryMethodId;
+      transaction.update(methodRef, {
+        status: 'active', role, authorizationCode, email: user.email, customerCode: String(customer.customer_code || '').slice(0, 128),
+        cardBrand: String(authorization.brand || '').slice(0, 32), last4,
+        expiryMonth: Number(authorization.exp_month || 0), expiryYear: Number(authorization.exp_year || 0),
+        verificationReference: reference, verificationRefundStatus: String(refund.status || 'pending'),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      transaction.update(accountRef, {
+        primaryPaymentMethodId: nextPrimary, secondaryPaymentMethodId: nextSecondary,
+        status: account.get('status') === 'past_due' ? 'past_due' : 'active',
+        billingEnabled: true, updatedAt: FieldValue.serverTimestamp(),
+      });
+      transaction.update(transactionRef, {
+        status: 'completed', refundStatus: String(refund.status || 'pending'), completedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+      });
+      transaction.create(auditRef, {
+        id: auditRef.id, workspaceId: String(transactionData.workspaceId), actorUid: user.uid,
+        actorName: `Workspace user ${user.uid}`, action: 'billing.payment_method_added', resourceType: 'billing_account',
+        resourceId: accountId, summary: `Added a ${role} PAYG payment method ending in ${last4}.`, createdAt: FieldValue.serverTimestamp(),
+      });
+    });
+    const updatedAccount = await db.doc(`billing_accounts/${String(transactionData.accountId)}`).get();
+    const updatedStatus = updatedAccount.get('status') === 'past_due' ? 'past_due' : 'active';
+    await setLinkedWorkspaceBillingState(String(transactionData.accountId), updatedStatus);
+    return res.json({ status: updatedStatus, message: updatedStatus === 'past_due' ? 'Card saved. Pay the outstanding balance to resume messaging.' : 'Your card is ready for PAYG billing.', card: { brand: String(authorization.brand || ''), last4, refundStatus: String(refund.status || 'pending') } });
+  } catch (error) {
+    if (error instanceof PaystackRequestError) {
+      await transactionRef.set({ status: 'refund_uncertain', refundHttpStatus: error.httpStatus, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      logger.warn('Paystack verification refund was not confirmed', { reference, httpStatus: error.httpStatus });
+      return res.status(502).json({ error: { code: 'VERIFICATION_REFUND_UNCONFIRMED', message: 'The card charge succeeded, but Paystack did not confirm its R1 refund. Do not retry this card setup; contact support.' } });
+    }
+    await transactionRef.set({ status: 'refund_uncertain', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    logger.error('Verified Paystack payment method could not be finalized', { reference });
+    return res.status(503).json({ error: { code: 'PAYMENT_METHOD_FINALIZATION_FAILED', message: 'The R1 refund was accepted but Konnector could not finish saving the card. Contact support before retrying.' } });
+  }
+});
+
+app.post('/api/workspaces/:workspaceId/billing/accounts/:accountId/workspaces', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = req.params.accountId;
+  const targetWorkspaceId = typeof req.body?.targetWorkspaceId === 'string' ? req.body.targetWorkspaceId : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetWorkspaceId)) return res.status(400).json({ error: { code: 'TARGET_WORKSPACE_INVALID', message: 'Choose a valid workspace to add to this billing account.' } });
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const targetWorkspaceRef = db.doc(`workspaces/${targetWorkspaceId}`);
+  const targetMemberRef = targetWorkspaceRef.collection('members').doc(access.uid);
+  const targetLinkRef = owned.accountRef.collection('workspaces').doc(targetWorkspaceId);
+  const auditRef = db.doc(`workspaces/${targetWorkspaceId}/audit_logs/${crypto.randomBytes(12).toString('hex')}`);
+  try {
+    await db.runTransaction(async (transaction) => {
+      const [target, member, account] = await Promise.all([
+        transaction.get(targetWorkspaceRef), transaction.get(targetMemberRef), transaction.get(owned.accountRef),
+      ]);
+      if (!account.exists || account.get('ownerUid') !== access.uid) throw new Error('BILLING_ACCOUNT_OWNER_REQUIRED');
+      if (!target.exists || !['Owner', 'Administrator'].includes(String(member.get('role') || ''))) throw new Error('TARGET_WORKSPACE_ACCESS_REQUIRED');
+      const previousAccountId = String(target.get('billingAccountId') || '');
+      if (previousAccountId === accountId) return;
+      const previousAccountRef = previousAccountId && BILLING_ACCOUNT_ID_PATTERN.test(previousAccountId)
+        ? db.doc(`billing_accounts/${previousAccountId}`) : null;
+      const previousAccount = previousAccountRef ? await transaction.get(previousAccountRef) : null;
+      if (previousAccountId && (!previousAccount?.exists || previousAccount.get('ownerUid') !== access.uid)) throw new Error('PREVIOUS_BILLING_ACCOUNT_OWNER_REQUIRED');
+      if (previousAccountRef) {
+        transaction.delete(previousAccountRef.collection('workspaces').doc(targetWorkspaceId));
+      }
+      const status = account.get('status') === 'active' && account.get('billingEnabled') === true ? 'active' : 'setup_required';
+      const timestamp = FieldValue.serverTimestamp();
+      transaction.set(targetLinkRef, { workspaceId: targetWorkspaceId, linkedAt: timestamp, linkedByUid: access.uid });
+      transaction.update(targetWorkspaceRef, { billingAccountId: accountId, billingStatus: status, updatedAt: timestamp });
+      transaction.create(auditRef, {
+        id: auditRef.id, workspaceId: targetWorkspaceId, actorUid: access.uid,
+        actorName: `Workspace user ${access.uid}`, action: 'billing.workspace_moved', resourceType: 'billing_account',
+        resourceId: accountId, summary: 'Moved workspace into a PAYG billing account.', createdAt: timestamp,
+      });
+    });
+    return res.json({ workspaceId: targetWorkspaceId, billingAccountId: accountId });
+  } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    const status = code === 'TARGET_WORKSPACE_ACCESS_REQUIRED' ? 403 : code === 'PREVIOUS_BILLING_ACCOUNT_OWNER_REQUIRED' ? 409 : 409;
+    return res.status(status).json({ error: { code: code || 'BILLING_WORKSPACE_MOVE_FAILED', message: code === 'PREVIOUS_BILLING_ACCOUNT_OWNER_REQUIRED' ? 'The old billing account owner must authorize this move.' : 'Workspace could not be moved into this billing account.' } });
+  }
+});
+
+app.delete('/api/workspaces/:workspaceId/billing/workspaces/:targetWorkspaceId', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = String(access.workspace.billingAccountId || '');
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const targetWorkspaceId = req.params.targetWorkspaceId;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetWorkspaceId)) return res.status(400).json({ error: { code: 'TARGET_WORKSPACE_INVALID', message: 'Workspace ID is invalid.' } });
+  const targetWorkspaceRef = db.doc(`workspaces/${targetWorkspaceId}`);
+  const targetMemberRef = targetWorkspaceRef.collection('members').doc(access.uid);
+  const targetMember = await targetMemberRef.get();
+  if (!['Owner', 'Administrator'].includes(String(targetMember.get('role') || ''))) return res.status(403).json({ error: { code: 'TARGET_WORKSPACE_ACCESS_REQUIRED', message: 'You must be an owner or administrator of the workspace to unlink it.' } });
+  const linkRef = owned.accountRef.collection('workspaces').doc(targetWorkspaceId);
+  const auditRef = db.doc(`workspaces/${targetWorkspaceId}/audit_logs/${crypto.randomBytes(12).toString('hex')}`);
+  try {
+    await db.runTransaction(async (transaction) => {
+      const [target, link] = await Promise.all([transaction.get(targetWorkspaceRef), transaction.get(linkRef)]);
+      if (!target.exists || target.get('billingAccountId') !== accountId || !link.exists) throw new Error('BILLING_LINK_NOT_FOUND');
+      const timestamp = FieldValue.serverTimestamp();
+      transaction.delete(linkRef);
+      transaction.update(targetWorkspaceRef, { billingAccountId: FieldValue.delete(), billingStatus: 'inactive', updatedAt: timestamp });
+      transaction.create(auditRef, {
+        id: auditRef.id, workspaceId: targetWorkspaceId, actorUid: access.uid,
+        actorName: `Workspace user ${access.uid}`, action: 'billing.workspace_unlinked', resourceType: 'billing_account',
+        resourceId: accountId, summary: 'Removed workspace from a PAYG billing account.', createdAt: timestamp,
+      });
+    });
+  } catch {
+    return res.status(409).json({ error: { code: 'BILLING_LINK_NOT_FOUND', message: 'The workspace is no longer attached to this billing account.' } });
+  }
+  return res.status(204).send();
+});
+
+app.post('/api/workspaces/:workspaceId/billing/payment-methods/:methodId/primary', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = String(access.workspace.billingAccountId || '');
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const methodId = req.params.methodId;
+  const methodRef = owned.accountRef.collection('payment_methods').doc(methodId);
+  const methodSnapshot = await methodRef.get();
+  if (!methodSnapshot.exists || methodSnapshot.get('status') !== 'active') return res.status(404).json({ error: { code: 'PAYMENT_METHOD_NOT_FOUND', message: 'Active payment method not found.' } });
+  const currentPrimary = String(owned.accountSnapshot.get('primaryPaymentMethodId') || '');
+  const currentSecondary = String(owned.accountSnapshot.get('secondaryPaymentMethodId') || '');
+  const nextPrimary = methodId;
+  const nextSecondary = currentPrimary && currentPrimary !== methodId ? currentPrimary : currentSecondary === methodId ? '' : currentSecondary;
+  const batch = db.batch();
+  batch.update(owned.accountRef, { primaryPaymentMethodId: nextPrimary, secondaryPaymentMethodId: nextSecondary, updatedAt: FieldValue.serverTimestamp() });
+  batch.update(methodRef, { role: 'primary', updatedAt: FieldValue.serverTimestamp() });
+  if (nextSecondary) batch.update(owned.accountRef.collection('payment_methods').doc(nextSecondary), { role: 'secondary', updatedAt: FieldValue.serverTimestamp() });
+  await batch.commit();
+  return res.json({ primaryPaymentMethodId: nextPrimary, secondaryPaymentMethodId: nextSecondary });
+});
+
+app.delete('/api/workspaces/:workspaceId/billing/payment-methods/:methodId', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = String(access.workspace.billingAccountId || '');
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const methodId = req.params.methodId;
+  const methodRef = owned.accountRef.collection('payment_methods').doc(methodId);
+  const methodSnapshot = await methodRef.get();
+  if (!methodSnapshot.exists || methodSnapshot.get('status') !== 'active') return res.status(404).json({ error: { code: 'PAYMENT_METHOD_NOT_FOUND', message: 'Active payment method not found.' } });
+  const primary = String(owned.accountSnapshot.get('primaryPaymentMethodId') || '');
+  const secondary = String(owned.accountSnapshot.get('secondaryPaymentMethodId') || '');
+  if (methodId === primary && !secondary) return res.status(409).json({ error: { code: 'BACKUP_CARD_REQUIRED', message: 'Add a replacement card before removing the primary card.' } });
+  const nextPrimary = methodId === primary ? secondary : primary;
+  const nextSecondary = methodId === secondary ? '' : secondary;
+  const batch = db.batch();
+  batch.delete(methodRef);
+  batch.update(owned.accountRef, {
+    primaryPaymentMethodId: nextPrimary, secondaryPaymentMethodId: nextSecondary,
+    ...(nextPrimary ? {} : { status: 'setup_required', billingEnabled: false }),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+  if (nextPrimary && methodId === primary) batch.update(owned.accountRef.collection('payment_methods').doc(nextPrimary), { role: 'primary', updatedAt: FieldValue.serverTimestamp() });
+  await batch.commit();
+  if (!nextPrimary) await setLinkedWorkspaceBillingState(accountId, 'setup_required');
+  return res.status(204).send();
+});
+
+app.post('/api/workspaces/:workspaceId/billing/collect', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const accountId = String(access.workspace.billingAccountId || '');
+  const owned = await requireBillingAccountOwner(accountId, access.uid, res);
+  if (!owned) return;
+  const secretKey = await getRuntimeSecret('PAYSTACK_SECRET_KEY');
+  if (!secretKey) return res.status(503).json({ error: { code: 'PAYMENT_PROVIDER_UNAVAILABLE', message: 'Paystack payment setup is not configured yet.' } });
+  try {
+    const currentMonth = monthWindowInSouthAfrica(new Date()).month;
+    const previousMonth = previousMonthWindowInSouthAfrica(new Date());
+    await chargeOneBillingAccount(owned.accountSnapshot, secretKey, currentMonth, previousMonth, true);
+    const refreshed = await owned.accountRef.get();
+    return res.json({ status: String(refreshed.get('status') || 'past_due') });
+  } catch (error) {
+    logger.warn('Manual PAYG collection attempt failed', { accountId, actorUid: access.uid, errorType: error instanceof Error ? error.name : 'UnknownError' });
+    return res.status(502).json({ error: { code: 'PAYG_COLLECTION_FAILED', message: 'The outstanding balance could not be collected. Check the payment method and try again.' } });
+  }
+});
 
 async function getIntegrationToken(workspaceId: string, integrationId: string, integration: FirebaseFirestore.DocumentData) {
   const privateSnap = await db.doc(privateCredentialDocumentPath(workspaceId, integrationId)).get();
@@ -1393,6 +2448,7 @@ app.post('/api/messages/send', async (req, res) => {
   const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator', 'Developer', 'Agent']);
   if (!access) return;
   if (access.workspace.status !== 'active') return res.status(403).json({ error: { code: 'WORKSPACE_SUSPENDED', message: 'Messaging is unavailable for this workspace.' } });
+  if (!await requireActivePaygBilling(workspaceId, res)) return;
   const [integrationSnapshot, conversationSnapshot] = await Promise.all([
     db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`).get(),
     db.doc(`workspaces/${workspaceId}/conversations/${conversationId}`).get(),
@@ -1767,7 +2823,7 @@ app.post('/v1/messages', async (req: Request, res: Response) => {
     return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Valid Konnector API key required.' } });
   }
   const keyHash = hashApiKey(authHeader.slice(7).trim());
-  const keySnap = await db.collectionGroup('api_keys').where('keyHash', '==', keyHash).limit(1).get();
+  const keySnap = await db.collectionGroup('private_api_keys').where('keyHash', '==', keyHash).limit(1).get();
   if (keySnap.empty) {
     return res.status(401).json({ error: { code: 'INVALID_API_KEY', message: 'API key not found.' } });
   }
@@ -1788,6 +2844,7 @@ app.post('/v1/messages', async (req: Request, res: Response) => {
   if (!workspaceSnapshot.exists || workspaceSnapshot.data()?.deletionStatus === 'deletion_requested') {
     return res.status(409).json({ error: { code: 'WORKSPACE_DELETION_IN_PROGRESS', message: 'Messaging is disabled while workspace deletion is in progress.' } });
   }
+  if (!await requireActivePaygBilling(workspaceId, res)) return;
   const ratePlan = workspaceSnapshot.get('apiRateLimitPlan');
   const quotas = rateLimitsForPlan(ratePlan);
   const quota = await consumeApiQuota(db, {
@@ -1830,11 +2887,14 @@ app.post('/v1/messages', async (req: Request, res: Response) => {
     return res.status(422).json({ error: { code: 'CONSENT_REQUIRED', message: 'A unique workspace contact with recorded opt-in is required.' } });
   }
   const conversations = await db.collection(`workspaces/${workspaceId}/conversations`)
-    .where('contactId', '==', contacts.docs[0].id).where('integrationId', '==', integrationId).limit(2).get();
+    .where('contactId', '==', contacts.docs[0].id).limit(2).get();
   if (conversations.size > 1) {
     return res.status(409).json({ error: { code: 'CONVERSATION_AMBIGUOUS', message: 'Conversation routing is ambiguous for this contact.' } });
   }
   const conversation = conversations.empty ? null : conversations.docs[0].data();
+  if (conversation && conversation.integrationId !== integrationId) {
+    return res.status(409).json({ error: { code: 'CONVERSATION_INTEGRATION_MISMATCH', message: 'This contact already has a chat assigned to another WhatsApp connection.' } });
+  }
   if (type === 'text' || ['image', 'video', 'audio', 'document'].includes(type)) {
     if (!isCustomerServiceWindowActive(conversation?.customerServiceWindowExpiresAt)) {
       return res.status(422).json({ error: { code: 'WINDOW_EXPIRED_TEMPLATE_REQUIRED', message: 'Free-form messages require an active 24-hour customer service window.' } });
@@ -1913,14 +2973,40 @@ app.post('/v1/messages', async (req: Request, res: Response) => {
     return res.status(502).json({ error: { code: 'META_API_ERROR', message: 'Meta Graph API rejected message.' } });
   }
 
-  await db.collection(`workspaces/${workspaceId}/audit_logs`).add({
-    actorUid: 'api_key',
-    actorName: keyDoc.name || 'REST API',
-    action: 'api.message.sent',
-    resourceType: 'message',
-    summary: `Sent ${type} message`,
-    createdAt: FieldValue.serverTimestamp(),
+  const providerMessages = Array.isArray(metaJson.messages) ? metaJson.messages : [];
+  const providerMessageId = providerMessages[0] && typeof providerMessages[0] === 'object'
+    ? String((providerMessages[0] as Record<string, unknown>).id || '')
+    : '';
+  if (!providerMessageId) return res.status(502).json({ error: { code: 'META_RESPONSE_INCOMPLETE', message: 'Meta did not return a message identifier; delivery is unconfirmed.' } });
+  const conversationId = conversations.empty
+    ? `conv_${crypto.createHash('sha256').update(`${integrationId}:${contacts.docs[0].id}`).digest('hex').slice(0, 32)}`
+    : conversations.docs[0].id;
+  const messageId = crypto.randomBytes(16).toString('hex');
+  const messageText = type === 'template'
+    ? `[${String(content.templateName)}] ${String(content.templateParams?.join(' ') || '')}`.trim()
+    : typeof content.text === 'string' ? content.text : `[${type}]`;
+  const timestamp = FieldValue.serverTimestamp();
+  const messageRecord = {
+    id: messageId, workspaceId, integrationId, conversationId, direction: 'outbound', type,
+    text: messageText, ...(type === 'template' ? { templateName: String(content.templateName) } : {}),
+    status: 'sent', providerMessageId, isSimulated: false, senderUid: 'api_key', createdAt: timestamp,
+  };
+  const batch = db.batch();
+  const conversationRef = db.doc(`workspaces/${workspaceId}/conversations/${conversationId}`);
+  batch.create(db.doc(`workspaces/${workspaceId}/messages/${messageId}`), messageRecord);
+  batch.set(conversationRef.collection('messages').doc(messageId), messageRecord);
+  batch.set(conversationRef, {
+    id: conversationId, workspaceId, integrationId, contactId: contacts.docs[0].id,
+    contactName: String(contactData.name || `+${recipientDigits}`), contactPhone: `+${recipientDigits}`,
+    channel: 'whatsapp', status: 'open', unreadCount: 0, tags: [],
+    lastMessagePreview: messageText.slice(0, 120), lastMessageAt: timestamp,
+    ...(!conversation ? { createdAt: timestamp } : {}), updatedAt: timestamp,
+  }, { merge: true });
+  batch.set(db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomBytes(12).toString('hex')}`), {
+    workspaceId, actorUid: 'api_key', actorName: keyDoc.name || 'REST API', action: 'api.message.sent',
+    resourceType: 'message', resourceId: messageId, summary: `Sent a WhatsApp ${type} message`, createdAt: timestamp,
   });
+  await batch.commit();
 
   return res.status(202).json({ data: metaJson });
 });
@@ -2205,6 +3291,191 @@ app.post('/api/meta/onboarding/claim', async (req: Request, res: Response) => {
 });
 
 export const api = onRequest({ region: 'europe-west1', cors: false, secrets: [KONNECTOR_SECRETS] }, app);
+
+async function usageForBillingMonth(accountId: string, window: { month: string; start: Date; end: Date }) {
+  const links = await db.collection(`billing_accounts/${accountId}/workspaces`).get();
+  const workspaceUsage = await Promise.all(links.docs.map(async (link) => {
+    const workspaceId = String(link.get('workspaceId') || link.id);
+    const linkedAtMs = timestampMillis(link.get('linkedAt'));
+    const start = linkedAtMs === null ? window.start : new Date(Math.max(window.start.getTime(), linkedAtMs));
+    const base = db.collectionGroup('messages')
+      .where('workspaceId', '==', workspaceId)
+      .where('createdAt', '>=', start)
+      .where('createdAt', '<', window.end)
+      .orderBy('createdAt', 'asc');
+    const records: Array<{ documentId: string; data: Record<string, unknown> }> = [];
+    let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+    let pageSnapshot: FirebaseFirestore.QuerySnapshot;
+    do {
+      let page = base.limit(1000);
+      if (cursor) page = page.startAfter(cursor) as typeof page;
+      pageSnapshot = await page.get();
+      for (const message of pageSnapshot.docs) {
+        cursor = message;
+        records.push({ documentId: message.id, data: message.data() });
+      }
+    } while (pageSnapshot.size === 1000);
+    return summarizeBillableMessages(records, window, linkedAtMs === null ? undefined : new Date(linkedAtMs));
+  }));
+  return workspaceUsage.reduce((total, usage) => ({
+    inboundMessages: total.inboundMessages + usage.inboundMessages,
+    outboundMessages: total.outboundMessages + usage.outboundMessages,
+    amountCents: total.amountCents + usage.amountCents,
+  }), { inboundMessages: 0, outboundMessages: 0, amountCents: 0 });
+}
+
+async function settleBillingInvoices(accountRef: FirebaseFirestore.DocumentReference, cycleMonth: string, invoiceMonths: string[], chargeReference: string, amountCents: number) {
+  const timestamp = FieldValue.serverTimestamp();
+  const chargeRef = accountRef.collection('charges').doc(cycleMonth);
+  const invoiceRefs = invoiceMonths.map((month) => accountRef.collection('invoices').doc(month));
+  for (let offset = 0; offset < invoiceRefs.length; offset += 400) {
+    const batch = db.batch();
+    for (const invoiceRef of invoiceRefs.slice(offset, offset + 400)) {
+      batch.set(invoiceRef, { status: 'paid', paidAt: timestamp, chargeReference, updatedAt: timestamp }, { merge: true });
+    }
+    await batch.commit();
+  }
+  await chargeRef.set({ status: 'paid', amountCents, completedAt: timestamp, updatedAt: timestamp }, { merge: true });
+}
+
+async function markBillingAccountState(accountId: string, status: 'active' | 'past_due' | 'setup_required') {
+  const accountRef = db.doc(`billing_accounts/${accountId}`);
+  await accountRef.set({ status, billingEnabled: status !== 'setup_required', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await setLinkedWorkspaceBillingState(accountId, status);
+}
+
+async function verifyExistingPaystackCharge(secretKey: string, reference: string, amountCents: number) {
+  try {
+    const result = await paystackRequest(secretKey, `transaction/verify/${encodeURIComponent(reference)}`);
+    return result.status === 'success' && Number(result.amount) === amountCents && result.currency === 'ZAR' && result.reference === reference
+      ? 'success' as const
+      : result.status === 'failed' ? 'failed' as const : 'pending' as const;
+  } catch (error) {
+    if (error instanceof PaystackRequestError && error.httpStatus >= 400 && error.httpStatus < 500) return 'failed' as const;
+    return 'pending' as const;
+  }
+}
+
+async function chargeOneBillingAccount(accountSnapshot: FirebaseFirestore.DocumentSnapshot, secretKey: string, cycleMonth: string, dueMonth: { month: string; start: Date; end: Date }, allowRetry = false) {
+  const accountId = accountSnapshot.id;
+  const accountRef = accountSnapshot.ref;
+  const invoiceRef = accountRef.collection('invoices').doc(dueMonth.month);
+  if (!(await invoiceRef.get()).exists) {
+    const usage = await usageForBillingMonth(accountId, dueMonth);
+    await db.runTransaction(async (transaction) => {
+      const existing = await transaction.get(invoiceRef);
+      if (!existing.exists) transaction.create(invoiceRef, {
+        id: dueMonth.month, month: dueMonth.month, accountId, currency: 'ZAR',
+        inboundMessages: usage.inboundMessages, outboundMessages: usage.outboundMessages,
+        amountCents: usage.amountCents, status: usage.amountCents > 0 ? 'unpaid' : 'paid',
+        createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+  }
+
+  const cycleRef = accountRef.collection('charges').doc(cycleMonth);
+  const cycle = await cycleRef.get();
+  if (cycle.exists && ['paid', 'carried_forward'].includes(String(cycle.get('status')))) return;
+  if (cycle.exists && ['failed', 'requires_action'].includes(String(cycle.get('status'))) && !allowRetry) return;
+  if (cycle.exists && ['failed', 'requires_action'].includes(String(cycle.get('status'))) && allowRetry) {
+    await cycleRef.set({ status: 'retrying', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  }
+  if (cycle.exists && cycle.get('status') === 'processing') {
+    const pendingReference = String(cycle.get('paystackReference') || '');
+    const pendingAmount = Number(cycle.get('amountCents') || 0);
+    if (!pendingReference || !pendingAmount) return;
+    const verified = await verifyExistingPaystackCharge(secretKey, pendingReference, pendingAmount);
+    if (verified === 'pending') return;
+    if (verified === 'success') {
+      const invoiceMonths = Array.isArray(cycle.get('invoiceMonths')) ? cycle.get('invoiceMonths') as string[] : [];
+      await settleBillingInvoices(accountRef, cycleMonth, invoiceMonths, pendingReference, pendingAmount);
+      await markBillingAccountState(accountId, 'active');
+      return;
+    }
+    await cycleRef.set({ status: 'failed', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  }
+
+  const invoiceSnapshot = await accountRef.collection('invoices').get();
+  const unpaid = invoiceSnapshot.docs.filter((invoice) => invoice.get('status') !== 'paid' && Number(invoice.get('amountCents') || 0) > 0);
+  const amountCents = unpaid.reduce((total, invoice) => total + Number(invoice.get('amountCents') || 0), 0);
+  if (amountCents < PAYSTACK_MINIMUM_CHARGE_CENTS) {
+    await cycleRef.set({ id: cycleMonth, month: cycleMonth, status: 'carried_forward', amountCents, invoiceMonths: unpaid.map((invoice) => invoice.id), currency: 'ZAR', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await markBillingAccountState(accountId, 'active');
+    return;
+  }
+
+  const account = (await accountRef.get()).data() || {};
+  const methodIds = [String(account.primaryPaymentMethodId || ''), String(account.secondaryPaymentMethodId || '')].filter(Boolean);
+  const methods = await Promise.all(methodIds.map(async (id) => ({ id, snapshot: await accountRef.collection('payment_methods').doc(id).get() })));
+  const activeMethods = methods.filter((item) => item.snapshot.exists && item.snapshot.get('status') === 'active' && item.snapshot.get('authorizationCode'));
+  if (activeMethods.length === 0) {
+    await markBillingAccountState(accountId, 'past_due');
+    return;
+  }
+
+  const invoiceMonths = unpaid.map((invoice) => invoice.id);
+  const attemptId = crypto.randomBytes(8).toString('hex');
+  for (const [index, method] of activeMethods.entries()) {
+    const chargeReference = `konchg_${cycleMonth.replace('-', '')}_${index + 1}_${attemptId}`;
+    await cycleRef.set({
+      id: cycleMonth, month: cycleMonth, status: 'processing', amountCents,
+      currency: 'ZAR', invoiceMonths, paystackReference: chargeReference,
+      paymentMethodId: method.id, attempt: index + 1, updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    try {
+      const result = await paystackRequest(secretKey, 'transaction/charge_authorization', {
+        body: {
+          authorization_code: String(method.snapshot.get('authorizationCode')),
+          email: String(method.snapshot.get('email') || account.email || ''),
+          amount: amountCents, currency: 'ZAR', reference: chargeReference,
+          metadata: { purpose: 'konnector_monthly_payg', billingAccountId: accountId, month: cycleMonth },
+        },
+      });
+      if (!isSuccessfulPaystackCharge(result, amountCents, chargeReference)) {
+        await cycleRef.set({ status: 'requires_action', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        await markBillingAccountState(accountId, 'past_due');
+        return;
+      }
+      await settleBillingInvoices(accountRef, cycleMonth, invoiceMonths, chargeReference, amountCents);
+      await markBillingAccountState(accountId, 'active');
+      return;
+    } catch (error) {
+      if (!(error instanceof PaystackRequestError) || error.httpStatus < 400 || error.httpStatus >= 500) {
+        logger.warn('PAYG charge response is uncertain; it will be verified before retry', { accountId, month: cycleMonth });
+        return;
+      }
+      logger.warn('PAYG card charge was declined', { accountId, month: cycleMonth, attempt: index + 1, httpStatus: error.httpStatus });
+    }
+  }
+  await cycleRef.set({ status: 'failed', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  for (const invoice of unpaid) await invoice.ref.set({ status: 'failed', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await markBillingAccountState(accountId, 'past_due');
+}
+
+export const chargeMonthlyBillingAccounts = onSchedule(
+  { region: 'europe-west1', schedule: '0 2 1 * *', timeZone: 'Africa/Johannesburg', retryCount: 3, maxInstances: 1, secrets: [KONNECTOR_SECRETS] },
+  async () => {
+    const secretKey = await getRuntimeSecret('PAYSTACK_SECRET_KEY');
+    if (!secretKey) {
+      logger.error('PAYG monthly billing skipped because the payment provider credential is not configured');
+      throw new Error('PAYG payment provider credential is not configured');
+    }
+    const now = new Date();
+    const currentMonth = monthWindowInSouthAfrica(now).month;
+    const previousMonth = previousMonthWindowInSouthAfrica(now);
+    const accounts = await db.collection('billing_accounts').where('billingEnabled', '==', true).get();
+    for (const account of accounts.docs) {
+      try {
+        await chargeOneBillingAccount(account, secretKey, currentMonth, previousMonth);
+      } catch (error) {
+        logger.error('PAYG monthly billing account failed', {
+          accountId: account.id, month: currentMonth,
+          errorType: error instanceof Error ? error.name : 'UnknownError',
+        });
+      }
+    }
+  },
+);
 
 async function persistPartnerAddedEvent(event: ReturnType<typeof extractMetaChanges>[number]): Promise<void> {
   const info = extractPartnerAddedInfo(event.wabaId, event.field, event.value);

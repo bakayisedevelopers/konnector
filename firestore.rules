@@ -130,7 +130,7 @@ service cloud.firestore {
 
     function isValidWorkspace(data) {
       return data.keys().hasAll(['id', 'name', 'slug', 'ownerId', 'currency', 'environmentMode', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'industry', 'country', 'currency', 'environmentMode', 'status', 'isReviewWorkspace', 'dataRetentionDays', 'apiRateLimitPlan', 'deletionStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'industry', 'country', 'currency', 'environmentMode', 'status', 'isReviewWorkspace', 'dataRetentionDays', 'apiRateLimitPlan', 'deletionStatus', 'billingAccountId', 'billingStatus', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         isBoundedString(data.name, 2, 100) &&
         isBoundedString(data.slug, 2, 80) &&
@@ -145,6 +145,8 @@ service cloud.firestore {
         (!('dataRetentionDays' in data) || (data.dataRetentionDays is number && data.dataRetentionDays >= 7 && data.dataRetentionDays <= 3650)) &&
         (!('apiRateLimitPlan' in data) || data.apiRateLimitPlan in ['free', 'starter', 'growth', 'enterprise']) &&
         (!('deletionStatus' in data) || data.deletionStatus in ['active', 'deletion_requested']) &&
+        isOptionalBoundedString(data, 'billingAccountId', 128) &&
+        (!('billingStatus' in data) || data.billingStatus in ['setup_required', 'active', 'past_due', 'suspended', 'inactive']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }

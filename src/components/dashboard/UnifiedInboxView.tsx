@@ -5,48 +5,43 @@ import {
   Image as ImageIcon,
   MessageSquarePlus,
   Send,
-  Sparkles,
-  Tag,
-  UserCheck,
 } from 'lucide-react';
 import {
+  collection,
   doc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
+  runTransaction,
   serverTimestamp,
-  setDoc,
   updateDoc,
-  writeBatch,
+  where,
 } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { auth, db } from '../../lib/firebase.ts';
 import { formatCustomerServiceWindow, timestampToDate } from '../../lib/customerServiceWindow.ts';
 import { selectWorkspaceWhatsAppIntegration } from '../../lib/internalMetaWorkspace.ts';
 import {
-  logWorkspaceAudit,
-  makeSafeId,
   subscribeConversationMessages,
-  subscribeConversationNotes,
 } from '../../lib/firestoreService.ts';
 import { canSendMessages } from '../../shared/constants.ts';
-import type { Conversation, InternalNote, Message, MessageType } from '../../shared/types.ts';
+import type { Conversation, Message, MessageType } from '../../shared/types.ts';
 
-export function UnifiedInboxView() {
-  const { activeWorkspace, activeRole, user, bundle, apiFetch, refreshBundle, isSuperAdmin } = useApp();
+export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => void }) {
+  const { activeWorkspace, activeRole, user, bundle, apiFetch, refreshBundle } = useApp();
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [conversationOverride, setConversationOverride] = useState<Conversation | null>(null);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'pending' | 'resolved'>('all');
   const [messages, setMessages] = useState<Message[]>([]);
-  const [notes, setNotes] = useState<InternalNote[]>([]);
   const [composerType, setComposerType] = useState<'text' | 'template' | 'image'>('text');
   const [textInput, setTextInput] = useState('');
   const [mediaUrl, setMediaUrl] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [templateParams, setTemplateParams] = useState<string[]>([]);
-  const [noteInput, setNoteInput] = useState('');
-  const [tagInput, setTagInput] = useState('');
-  const [newContactName, setNewContactName] = useState('');
-  const [newContactPhone, setNewContactPhone] = useState('');
+  const [selectedContactId, setSelectedContactId] = useState('');
   const [showNewThread, setShowNewThread] = useState(false);
+  const [creatingChat, setCreatingChat] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [windowNow, setWindowNow] = useState(() => Date.now());
@@ -56,21 +51,18 @@ export function UnifiedInboxView() {
     customerServiceWindowExpiresAt: unknown;
   } | null>(null);
 
-  const selectedConv =
-    bundle.conversations.find((c) => c.id === selectedConvId) || bundle.conversations[0] || null;
+  const selectedConv = selectedConvId
+    ? bundle.conversations.find((conversation) => conversation.id === selectedConvId)
+      || (conversationOverride?.id === selectedConvId ? conversationOverride : null)
+    : bundle.conversations[0] || null;
 
   useEffect(() => {
     if (!activeWorkspace || !selectedConv) {
       setMessages([]);
-      setNotes([]);
       return;
     }
     const unsubMsgs = subscribeConversationMessages(activeWorkspace.id, selectedConv.id, setMessages);
-    const unsubNotes = subscribeConversationNotes(activeWorkspace.id, selectedConv.id, setNotes);
-    return () => {
-      unsubMsgs();
-      unsubNotes();
-    };
+    return () => unsubMsgs();
   }, [activeWorkspace?.id, selectedConv?.id]);
 
   useEffect(() => {
@@ -139,59 +131,94 @@ export function UnifiedInboxView() {
     } catch (err) { setError(err instanceof Error ? err.message : 'Media download failed.'); }
   };
 
+  const normalizePhone = (phone: string) => phone.replace(/\D/g, '');
+  const visibleConversationKeys = new Set<string>();
   const filteredConversations = bundle.conversations.filter((c) => {
-    const matchesStatus = statusFilter === 'all' || c.status === statusFilter;
+    const uniqueKey = normalizePhone(c.contactPhone) || c.contactId;
+    if (visibleConversationKeys.has(uniqueKey)) return false;
+    visibleConversationKeys.add(uniqueKey);
     const q = search.trim().toLowerCase();
     const matchesSearch =
       !q ||
       c.contactName.toLowerCase().includes(q) ||
       c.contactPhone.toLowerCase().includes(q) ||
       (c.lastMessagePreview || '').toLowerCase().includes(q);
-    return matchesStatus && matchesSearch;
+    return matchesSearch;
   });
+
+  const contactsWithConversation = new Set(bundle.conversations.flatMap((conversation) => {
+    const matches = bundle.contacts.filter((item) => item.id === conversation.contactId || normalizePhone(item.phone) === normalizePhone(conversation.contactPhone));
+    return matches.map((item) => item.id);
+  }));
+  const phoneCounts = new Map<string, number>();
+  bundle.contacts.forEach((item) => phoneCounts.set(normalizePhone(item.phone), (phoneCounts.get(normalizePhone(item.phone)) || 0) + 1));
+  const duplicateContactNumbers = [...phoneCounts.values()].some((count) => count > 1);
+  const unthreadedContacts = bundle.contacts.filter((item) => !contactsWithConversation.has(item.id) && phoneCounts.get(normalizePhone(item.phone)) === 1);
+  const availableContacts = unthreadedContacts.filter((item) => item.optInStatus === 'opted_in');
 
   const handleCreateConversation = async (e: React.FormEvent) => {
     e.preventDefault();
+    const selectedContact = bundle.contacts.find((item) => item.id === selectedContactId);
+    if (!selectedContact) {
+      setError('Choose a saved contact to start a chat.');
+      return;
+    }
     if (!whatsappInt) {
       setError('Connect a WhatsApp Cloud API integration first.');
       return;
     }
     setError(null);
-    const contactId = makeSafeId('cnt');
-    const convId = makeSafeId('conv');
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'workspaces', activeWorkspace.id, 'contacts', contactId), {
-      id: contactId,
-      workspaceId: activeWorkspace.id,
-      name: newContactName.trim(),
-      phone: newContactPhone.trim(),
-      channel: 'whatsapp',
-      optInStatus: 'pending',
-      tags: [],
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'workspaces', activeWorkspace.id, 'conversations', convId), {
-      id: convId,
-      workspaceId: activeWorkspace.id,
-      integrationId: whatsappInt.id,
-      contactId,
-      contactName: newContactName.trim(),
-      contactPhone: newContactPhone.trim(),
-      channel: 'whatsapp',
-      status: 'open',
-      unreadCount: 0,
-      lastMessagePreview: 'New conversation started',
-      tags: [],
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    setSelectedConvId(convId);
-    setShowNewThread(false);
-    setNewContactName('');
-    setNewContactPhone('');
-    await refreshBundle();
+    setCreatingChat(true);
+    try {
+      const conversationCollection = collection(db, 'workspaces', activeWorkspace.id, 'conversations');
+      const [byContact, byPhone] = await Promise.all([
+        getDocs(query(conversationCollection, where('contactId', '==', selectedContact.id), limit(2))),
+        getDocs(query(conversationCollection, where('contactPhone', '==', selectedContact.phone), limit(2))),
+      ]);
+      const matchingConversations = [...byContact.docs, ...byPhone.docs]
+        .filter((snapshot) => snapshot.get('contactId') === selectedContact.id || normalizePhone(String(snapshot.get('contactPhone') || '')) === normalizePhone(selectedContact.phone));
+      if (new Set(matchingConversations.map((snapshot) => snapshot.id)).size > 1) throw new Error('More than one existing chat matches this contact. Ask a workspace administrator to reconcile the duplicate records before messaging.');
+      const existingConversation = matchingConversations[0];
+      if (existingConversation) {
+        setSelectedConvId(existingConversation.id);
+        setConversationOverride({ ...existingConversation.data(), id: existingConversation.id } as Conversation);
+        setSelectedContactId('');
+        setShowNewThread(false);
+        await refreshBundle();
+        return;
+      }
+      const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${whatsappInt.id}:${selectedContact.id}`));
+      const digestHex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      const convId = `conv_${digestHex.slice(0, 32)}`;
+      const convRef = doc(db, 'workspaces', activeWorkspace.id, 'conversations', convId);
+      const resolvedId = await runTransaction(db, async (transaction) => {
+        const [contactSnapshot, deterministic] = await Promise.all([
+          transaction.get(doc(db, 'workspaces', activeWorkspace.id, 'contacts', selectedContact.id)),
+          transaction.get(convRef),
+        ]);
+        if (!contactSnapshot.exists()) throw new Error('This contact is no longer available. Refresh Contacts and try again.');
+        if (!deterministic.exists()) transaction.set(convRef, {
+          id: convId, workspaceId: activeWorkspace.id, integrationId: whatsappInt.id,
+          contactId: selectedContact.id, contactName: selectedContact.name, contactPhone: selectedContact.phone,
+          channel: 'whatsapp', status: 'open', unreadCount: 0, lastMessagePreview: '', tags: [],
+          createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+        });
+        return convId;
+      });
+      setSelectedConvId(resolvedId);
+      setConversationOverride({
+        id: resolvedId, workspaceId: activeWorkspace.id, integrationId: whatsappInt.id,
+        contactId: selectedContact.id, contactName: selectedContact.name, contactPhone: selectedContact.phone,
+        channel: 'whatsapp', status: 'open', unreadCount: 0, createdAt: new Date(), updatedAt: new Date(),
+      });
+      setSelectedContactId('');
+      setShowNewThread(false);
+      await refreshBundle();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start this chat.');
+    } finally {
+      setCreatingChat(false);
+    }
   };
 
   const handleSendMessage = async (e: React.FormEvent) => {
@@ -240,30 +267,6 @@ export function UnifiedInboxView() {
 
       if (!res.messageId || !res.providerMessageId) throw new Error('The server did not confirm the WhatsApp message reference.');
 
-      const date = new Date().toISOString().slice(0, 10);
-      const usageId = `${activeWorkspace.id}_${date}_wa`;
-      await setDoc(
-        doc(db, 'workspaces', activeWorkspace.id, 'usage_records', usageId),
-        {
-          id: usageId,
-          workspaceId: activeWorkspace.id,
-          date,
-          channel: 'whatsapp',
-          category: msgType === 'template' ? 'UTILITY' : 'SERVICE',
-          incomingMessages: 0,
-          outgoingMessages: messages.filter((m) => m.direction === 'outbound').length + 1,
-          deliveredMessages: messages.filter((m) => m.direction === 'outbound' && ['delivered', 'read'].includes(m.status)).length,
-          failedMessages: 0,
-          apiRequests: 1,
-          webhookDeliveries: 0,
-          estimatedCostUsd: res.isSimulated ? 0 : 0.0076,
-          estimatedCostZar: res.isSimulated ? 0 : 0.138,
-          isSimulated: res.isSimulated,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-
       setTextInput('');
       setMediaUrl('');
       setTemplateParams([]);
@@ -275,79 +278,27 @@ export function UnifiedInboxView() {
     }
   };
 
-  const handleSimulateInbound = async () => {
-    if (!selectedConv) return;
-    setError(null);
-    try {
-      const res = await apiFetch<{
-        messageId: string;
-        providerMessageId: string;
-        customerServiceWindowExpiresAt: string;
-      }>('/api/messages/simulate-inbound', {
-        method: 'POST',
-        body: JSON.stringify({
-          workspaceId: activeWorkspace.id,
-          integrationId: selectedConv.integrationId,
-          from: selectedConv.contactPhone,
-          contactName: selectedConv.contactName,
-          text: 'Hello! Checking on my booking status.',
-        }),
-      });
-
-      if (!res.messageId || !res.providerMessageId) throw new Error('The simulation did not return its stored message reference.');
-      await refreshBundle();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Inbound simulation failed.');
+  const selectConversation = (conversationId: string) => {
+    setSelectedConvId(conversationId);
+    setConversationOverride(null);
+    const conversation = bundle.conversations.find((item) => item.id === conversationId);
+    if (conversation && conversation.unreadCount > 0) {
+      void updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', conversationId), {
+        unreadCount: 0,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
   };
 
-  const handleAddNote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedConv || !user || !noteInput.trim()) return;
-    const noteId = makeSafeId('note');
-    await setDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id, 'notes', noteId), {
-      id: noteId,
-      workspaceId: activeWorkspace.id,
-      conversationId: selectedConv.id,
-      authorUid: user.uid,
-      authorName: user.displayName || user.email || 'Agent',
-      body: noteInput.trim(),
-      createdAt: serverTimestamp(),
-    });
-    setNoteInput('');
-  };
-
-  const handleStatusChange = async (status: Conversation['status']) => {
-    if (!selectedConv) return;
-    await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
-    await logWorkspaceAudit(activeWorkspace.id, 'conversation.status_updated', 'conversation', `Marked conversation ${status}`, selectedConv.id);
-    await refreshBundle();
-  };
-
-  const handleAddTag = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedConv || !tagInput.trim()) return;
-    const nextTags = Array.from(new Set([...(selectedConv.tags || []), tagInput.trim().slice(0, 30)])).slice(0, 10);
-    await updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', selectedConv.id), {
-      tags: nextTags,
-      updatedAt: serverTimestamp(),
-    });
-    setTagInput('');
-    await refreshBundle();
-  };
-
   return (
-    <div className="w-full min-w-0 max-w-full space-y-4">
+    <div className="flex h-full min-h-0 w-full min-w-0 max-w-full flex-col gap-3 overflow-hidden">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            Unified Inbox
+            Messages
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Multi-channel conversation workspace with live Firestore listeners and 24-hour WhatsApp window enforcement.
+            WhatsApp conversations and message history for this workspace.
           </p>
         </div>
         {canSend && (
@@ -357,44 +308,25 @@ export function UnifiedInboxView() {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300 self-start"
           >
             <MessageSquarePlus className="w-4 h-4" />
-            New Conversation
+            New chat
           </button>
         )}
       </div>
 
       {showNewThread && (
-        <form
-          onSubmit={handleCreateConversation}
-          className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-end gap-3"
-        >
-          <div>
-            <label className="block text-xs font-medium mb-1">Contact Name</label>
-            <input
-              type="text"
-              required
-              value={newContactName}
-              onChange={(e) => setNewContactName(e.target.value)}
-              placeholder="Thabo Ndlovu"
-              className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1">WhatsApp Number (E.164)</label>
-            <input
-              type="text"
-              required
-              value={newContactPhone}
-              onChange={(e) => setNewContactPhone(e.target.value)}
-              placeholder="+27821234567"
-              className="px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-          </div>
-          <button
-            type="submit"
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
-          >
-            Start Thread
-          </button>
+        <form onSubmit={handleCreateConversation} className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 sm:flex-row sm:items-end">
+          {availableContacts.length > 0 ? <>
+            <label className="min-w-0 flex-1 text-xs font-medium">Choose a contact without an existing chat
+              <select required value={selectedContactId} onChange={(event) => setSelectedContactId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950">
+                <option value="">Select contact…</option>
+                {availableContacts.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.phone}</option>)}
+              </select>
+            </label>
+            <button type="submit" disabled={creatingChat || !selectedContactId} className="rounded-lg bg-lime-400 px-4 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50">{creatingChat ? 'Opening…' : 'Open chat'}</button>
+          </> : <div className="flex w-full flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-300">
+            <span>{bundle.contacts.length === 0 ? 'Add a contact before starting a chat.' : duplicateContactNumbers ? 'Some contacts share a phone number. Resolve duplicate contact records before starting another chat.' : unthreadedContacts.length > 0 ? 'Record WhatsApp opt-in for a contact in Contacts before starting a new business-initiated chat.' : 'Every saved contact already has a chat.'}</span>
+            <button type="button" onClick={onOpenContacts} className="font-semibold text-emerald-700 underline dark:text-lime-400">Go to Contacts</button>
+          </div>}
         </form>
       )}
 
@@ -404,9 +336,9 @@ export function UnifiedInboxView() {
         </div>
       )}
 
-      <div className="grid w-full min-w-0 max-w-full grid-cols-1 lg:grid-cols-12 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden min-h-[600px]">
+      <div className="grid min-h-0 flex-1 w-full min-w-0 max-w-full grid-cols-1 grid-rows-[minmax(120px,0.38fr)_minmax(0,1fr)] overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:grid-rows-1 lg:grid-cols-[minmax(240px,0.85fr)_minmax(0,2fr)]">
         {/* Conversation List */}
-        <div className="min-w-0 flex max-h-[300px] flex-col border-b border-slate-200 dark:border-slate-800 lg:col-span-3 lg:max-h-none lg:border-b-0 lg:border-r">
+        <div className="flex min-h-0 min-w-0 flex-col border-b border-slate-200 dark:border-slate-800 lg:border-b-0 lg:border-r">
           <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
             <input
               type="search"
@@ -415,35 +347,19 @@ export function UnifiedInboxView() {
               placeholder="Search contacts or phone..."
               className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
             />
-            <div className="flex items-center gap-1">
-              {(['all', 'open', 'pending', 'resolved'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`flex-1 py-1 text-[11px] font-semibold rounded capitalize ${
-                    statusFilter === st
-                      ? 'bg-lime-400 text-slate-950'
-                      : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
-            </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+          <div className="min-h-0 flex-1 overflow-y-auto scrollbar-hidden divide-y divide-slate-100 dark:divide-slate-800">
             {filteredConversations.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
-                No conversations match your filter.
+                No chats match your search.
               </div>
             ) : (
               filteredConversations.map((conv) => (
                 <button
                   key={conv.id}
                   type="button"
-                  onClick={() => setSelectedConvId(conv.id)}
+                  onClick={() => selectConversation(conv.id)}
                   className={`w-full min-w-0 text-left p-3.5 transition-colors ${
                     selectedConv?.id === conv.id
                       ? 'bg-lime-100/70 dark:bg-lime-950/35'
@@ -456,7 +372,7 @@ export function UnifiedInboxView() {
                     </span>
                     {conv.unreadCount > 0 && (
                       <span className="text-[11px] font-mono font-semibold text-emerald-700 dark:text-lime-400">
-                        {conv.unreadCount} new
+                        {conv.unreadCount}
                       </span>
                     )}
                   </div>
@@ -473,7 +389,7 @@ export function UnifiedInboxView() {
         </div>
 
         {/* Message Thread & Composer */}
-        <div className="min-w-0 flex flex-col border-b border-slate-200 dark:border-slate-800 lg:col-span-6 lg:border-b-0 lg:border-r">
+        <div className="flex min-h-0 min-w-0 flex-col overflow-hidden lg:border-b-0">
           {!selectedConv ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2 text-slate-500">
               <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -507,19 +423,9 @@ export function UnifiedInboxView() {
                   )}
                 </div>
 
-                {canSend && isSuperAdmin && activeWorkspace.isReviewWorkspace && (
-                  <button
-                    type="button"
-                    onClick={handleSimulateInbound}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                    Simulate Inbound (Test)
-                  </button>
-                )}
               </div>
 
-              <div className="min-w-0 max-h-[420px] flex-1 space-y-3 overflow-y-auto bg-stone-50/50 p-4 dark:bg-zinc-950/40 sm:p-5">
+              <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto scrollbar-hidden bg-stone-50/50 p-4 dark:bg-zinc-950/40 sm:p-5">
                 {messages.length === 0 ? (
                   <div className="text-center text-xs text-slate-500 py-10">
                     No messages yet. Incoming customer messages open a 24-hour reply window. You can also send an approved Meta template.
@@ -589,7 +495,7 @@ export function UnifiedInboxView() {
 
                 {!windowState.active && composerType !== 'template' && (
                   <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
-                    The 24-hour customer service window is closed. Choose an approved Meta template to send a business-initiated message, or simulate an inbound customer reply in the internal test workspace.
+                    The 24-hour customer service window is closed. Choose an approved Meta template to send a business-initiated message.
                   </div>
                 )}
 
@@ -671,90 +577,6 @@ export function UnifiedInboxView() {
           )}
         </div>
 
-        {/* Contact Details, Assignment & Internal Notes */}
-        <div className="min-w-0 p-4 space-y-5 bg-slate-50/40 dark:bg-slate-950/30 lg:col-span-3">
-          {selectedConv ? (
-            <>
-              <div className="space-y-2">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Conversation Controls
-                </h3>
-                <select
-                  value={selectedConv.status}
-                  onChange={(e) => handleStatusChange(e.target.value as Conversation['status'])}
-                  className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                >
-                  <option value="open">Status: Open</option>
-                  <option value="pending">Status: Pending</option>
-                  <option value="resolved">Status: Resolved</option>
-                  <option value="closed">Status: Closed</option>
-                </select>
-                <div className="text-xs text-slate-500 flex items-center gap-1.5 pt-1">
-                  <UserCheck className="w-3.5 h-3.5" />
-                  Opt-in: <span className="font-medium">{contact?.optInStatus || 'pending'}</span>
-                </div>
-              </div>
-
-              <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                  <Tag className="w-3.5 h-3.5" /> Tags
-                </h3>
-                <div className="text-xs text-slate-600 dark:text-slate-400">
-                  {(selectedConv.tags && selectedConv.tags.length > 0)
-                    ? selectedConv.tags.join(' · ')
-                    : 'No tags assigned'}
-                </div>
-                <form onSubmit={handleAddTag} className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={tagInput}
-                    onChange={(e) => setTagInput(e.target.value)}
-                    placeholder="Add tag..."
-                    className="flex-1 px-2.5 py-1 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                  <button type="submit" className="px-2.5 py-1 text-xs rounded bg-slate-200 dark:bg-slate-800">
-                    Add
-                  </button>
-                </form>
-              </div>
-
-              <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Internal Team Notes
-                </h3>
-                <div className="space-y-2 max-h-44 overflow-y-auto">
-                  {notes.length === 0 ? (
-                    <p className="text-xs text-slate-500">No internal notes yet.</p>
-                  ) : (
-                    notes.map((n) => (
-                      <div key={n.id} className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-900/50 text-xs">
-                        <div className="font-medium text-slate-900 dark:text-slate-100">{n.authorName}</div>
-                        <p className="text-slate-700 dark:text-slate-300 mt-0.5">{n.body}</p>
-                      </div>
-                    ))
-                  )}
-                </div>
-                <form onSubmit={handleAddNote} className="space-y-2">
-                  <textarea
-                    rows={2}
-                    value={noteInput}
-                    onChange={(e) => setNoteInput(e.target.value)}
-                    placeholder="Add internal note (never sent to customer)..."
-                    className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                  />
-                  <button
-                    type="submit"
-                    className="w-full py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    Save Note
-                  </button>
-                </form>
-              </div>
-            </>
-          ) : (
-            <p className="text-xs text-slate-500">Select a conversation to view contact details.</p>
-          )}
-        </div>
       </div>
     </div>
   );

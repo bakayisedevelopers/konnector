@@ -15,6 +15,7 @@ import { BakayiseMigrationNotice } from './components/BakayiseMigrationNotice.ts
 import { AppProvider, useApp } from './contexts/AppContext.tsx';
 import { ThemeProvider } from './contexts/ThemeContext.tsx';
 import { BAKAYISE_CALLBACK_PATH, BAKAYISE_MIGRATION_CALLBACK_PATH, returnToProductHome } from './lib/bakayiseBroker.ts';
+import { isDashboardRoute } from './lib/dashboardRoutes.ts';
 
 type ViewMode = 'landing' | 'auth-signin' | 'auth-signup' | 'docs' | 'console';
 
@@ -44,6 +45,7 @@ function AppRouter() {
   const hostname = typeof window === 'undefined' ? '' : window.location.hostname.toLowerCase();
   const isAdminPortal = hostname === 'admin.konnector.bakayise.com' || hostname === 'bakayise-konnector-admin.web.app';
   const pathname = typeof window === 'undefined' ? '' : window.location.pathname.replace(/\/+$/, '') || '/';
+  const isDirectDashboardRoute = isDashboardRoute(pathname);
   if (pathname === BAKAYISE_CALLBACK_PATH) {
     return (
       <BakayiseCallbackView
@@ -149,11 +151,21 @@ function AppRouter() {
   }
 
   // If authenticated and user requested console (or signed in from auth screen)
-  if (user && (view === 'console' || view === 'auth-signin' || view === 'auth-signup')) {
+  // A signed-in user opening the product root should resume the dashboard at
+  // Overview. The DashboardShell already treats an unqualified route as Overview.
+  const isAuthenticatedHomeRoute = pathname === '/';
+  if (user && (isDirectDashboardRoute || isAuthenticatedHomeRoute || view === 'console' || view === 'auth-signin' || view === 'auth-signup')) {
     if (workspaces.length === 0) {
       return <OnboardingWizard />;
     }
-    return <DashboardShell onBackToLanding={() => setView('landing')} />;
+    return <DashboardShell onBackToLanding={() => { window.history.pushState({}, '', '/overview'); setView('console'); }} />;
+  }
+
+  if (isDirectDashboardRoute && !user) {
+    return <>
+      <AuthView initialMode="signin" onBack={() => { window.history.pushState({}, '', '/'); setView('landing'); }} onOpenLegal={setLegalDoc} />
+      <LegalModal docType={legalDoc} onClose={() => setLegalDoc(null)} />
+    </>;
   }
 
   if (view === 'auth-signin' || view === 'auth-signup') {

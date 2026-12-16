@@ -19,7 +19,7 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
   const { activeWorkspace, bundle, runtimeConfig } = useApp();
   const [activeSection, setActiveSection] = useState<(typeof DOC_SECTIONS)[number]['id']>('getting-started');
   const [apiKeyInput, setApiKeyInput] = useState('');
-  const [endpoint, setEndpoint] = useState<'/v1/health' | '/v1/integrations' | '/v1/messages' | '/v1/conversations' | '/v1/usage'>('/v1/health');
+  const [endpoint, setEndpoint] = useState<'/v1/health' | '/v1/messages'>('/v1/health');
   const [bodyInput, setBodyInput] = useState(
     JSON.stringify(
       {
@@ -43,7 +43,6 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
     whatsappConnect: Boolean(bundle?.integrations?.some((i) => i.provider === 'whatsapp' && i.status === 'connected')),
     sendAndReceive: Boolean(bundle?.conversations?.length > 0),
     dataDeletionUrl: true,
-    embeddedSignupFlag: false,
   });
 
   const runPlayground = async (e: React.FormEvent) => {
@@ -126,13 +125,13 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
                   <BookOpen className="w-4 h-4" /> Getting Started
                 </div>
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                  Integrate any application in four steps
+                  Send a WhatsApp message in four steps
                 </h2>
                 <ol className="list-decimal pl-5 space-y-2 text-xs sm:text-sm">
                   <li>Create a business workspace in Konnector and choose your environment mode (development, test, or production).</li>
-                  <li>Connect WhatsApp Cloud API via Manual Credentials (WABA ID, Phone Number ID, Meta System User Token, App Secret) or Test Sandbox mode.</li>
+                  <li>Request access to a WhatsApp Cloud API connection for your workspace. Customer connection setup is currently restricted.</li>
                   <li>Generate a scoped API key (`kn_test_...` or `kn_live_...`) under API Keys.</li>
-                  <li>Send provider-independent requests to <code className="font-mono">{runtimeConfig.apiBaseUrl}/messages</code> without embedding Firebase or Meta credentials in your client apps.</li>
+                  <li>Send a message to a saved contact with consent using <code className="font-mono">{runtimeConfig.apiBaseUrl}/messages</code>. Free-form text also requires an open 24-hour customer service window.</li>
                 </ol>
               </div>
             )}
@@ -145,7 +144,7 @@ export function DeveloperDocsView({ standalone = false, onBack }: { standalone?:
                 </p>
                 <pre className="p-4 rounded-lg bg-slate-950 text-slate-200 font-mono text-xs overflow-x-auto">
 {`Authorization: Bearer kn_live_xxxxxxxxxxxxxxxxxxxxxxxx
-Idempotency-Key: unique-request-uuid-001`}
+`}
                 </pre>
               </div>
             )}
@@ -157,8 +156,8 @@ Idempotency-Key: unique-request-uuid-001`}
                   Konnector communicates directly with Meta Graph API (<code className="font-mono">{runtimeConfig.metaGraphApiVersion}</code>) without intermediary providers.
                 </p>
                 <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
-                  <li><strong>Method A (Manual):</strong> Supply your own Meta App ID, WABA ID, Phone Number ID, System User Access Token, and App Secret. Secrets are encrypted with AES-256-GCM on the server.</li>
-                  <li><strong>Method B (Embedded Signup):</strong> Controlled by platform feature flag until Meta Business Verification and Tech Provider App Review are completed.</li>
+                  <li>Customer WhatsApp connection setup is restricted while Meta approval is pending. Contact the Konnector team to request a workspace connection.</li>
+                  <li>Embedded Signup remains disabled. Meta credentials are handled by authorized server-side administrators and are never placed in the browser.</li>
                 </ul>
               </div>
             )}
@@ -242,7 +241,7 @@ const expected = crypto.createHmac('sha256', signingSecret)
 
                 <div className="space-y-2 text-xs">
                   <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <strong>whatsapp_business_messaging:</strong> Used exclusively to dispatch authorized outbound messages/templates and ingest inbound customer messages &amp; delivery receipts inside the workspace Unified Inbox.
+                  <strong>whatsapp_business_messaging:</strong> Used exclusively to dispatch authorized outbound messages/templates and ingest inbound customer messages &amp; delivery receipts inside the workspace Messages view.
                   </div>
                   <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                     <strong>whatsapp_business_management:</strong> Used to discover connected WhatsApp Business Accounts, verify Phone Number IDs, manage message templates, and subscribe workspace webhooks.
@@ -257,9 +256,8 @@ const expected = crypto.createHmac('sha256', signingSecret)
                     { key: 'businessVerification', label: 'Meta Business Verification completed in Meta Business Suite' },
                     { key: 'testWorkspace', label: 'Dedicated Meta App Review test workspace configured' },
                     { key: 'whatsappConnect', label: 'Eligible WhatsApp test number connected and validated' },
-                    { key: 'sendAndReceive', label: 'Real outbound & inbound message flow verified in Unified Inbox' },
+                    { key: 'sendAndReceive', label: 'Real outbound & inbound message flow verified in Messages' },
                     { key: 'dataDeletionUrl', label: 'Data Deletion Callback endpoint & POPIA controls active' },
-                    { key: 'embeddedSignupFlag', label: 'Embedded Signup feature flag enabled after Tech Provider approval' },
                   ].map((item) => (
                     <button
                       key={item.key}
@@ -298,10 +296,7 @@ const expected = crypto.createHmac('sha256', signingSecret)
                         className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                       >
                         <option value="/v1/health">GET /v1/health</option>
-                        <option value="/v1/integrations">GET /v1/integrations</option>
                         <option value="/v1/messages">POST /v1/messages</option>
-                        <option value="/v1/conversations">GET /v1/conversations</option>
-                        <option value="/v1/usage">GET /v1/usage</option>
                       </select>
                     </div>
                     <div>

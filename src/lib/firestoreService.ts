@@ -395,7 +395,7 @@ export async function saveIntegrationMeta(workspaceId: string, integration: Omit
 
 export async function updateWorkspaceDetails(
   workspaceId: string,
-  updates: Partial<Pick<Workspace, 'name' | 'industry' | 'country' | 'currency' | 'environmentMode' | 'dataRetentionDays'>>
+  updates: Partial<Pick<Workspace, 'name' | 'slug' | 'industry' | 'country' | 'currency' | 'environmentMode' | 'dataRetentionDays'>>
 ) {
   const path = `workspaces/${workspaceId}`;
   try {

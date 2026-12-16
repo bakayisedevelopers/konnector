@@ -3,6 +3,7 @@ dist
 build
 .konnector-data
 .env
+.env.local
 functions/.env
 functions/.env.*
 !functions/.env.example

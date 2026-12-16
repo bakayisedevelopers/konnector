@@ -3,7 +3,7 @@ import { Building2, Check, Plus, ShieldCheck } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
 import type { CurrencyCode, EnvironmentMode } from '../../shared/types.ts';
 
-export function WorkspacesView() {
+export function WorkspacesView({ onOpenDetails }: { onOpenDetails: (workspaceId: string) => void }) {
   const { workspaces, activeWorkspace, setActiveWorkspaceId, createWorkspace } = useApp();
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState('');
@@ -151,14 +151,23 @@ export function WorkspacesView() {
                 )}
               </div>
 
-              <button
-                type="button"
-                disabled={isActive}
-                onClick={() => setActiveWorkspaceId(ws.id)}
-                className="w-full py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
-              >
-                {isActive ? 'Currently Selected' : 'Switch to Workspace'}
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={isActive}
+                  onClick={() => setActiveWorkspaceId(ws.id)}
+                  className="py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {isActive ? 'Selected' : 'Switch'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setActiveWorkspaceId(ws.id); onOpenDetails(ws.id); }}
+                  className="py-2 text-xs font-semibold rounded-lg bg-lime-400 text-slate-950 hover:bg-lime-300"
+                >
+                  Details
+                </button>
+              </div>
             </div>
           );
         })}

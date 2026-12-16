@@ -1,22 +1,58 @@
-import React, { useState } from 'react';
-import { Plus, Trash2, Users } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Check, Clock3, Plus, Trash2, Users, Workflow } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { db } from '../../lib/firebase.ts';
-import { logWorkspaceAudit } from '../../lib/firestoreService.ts';
+import { logWorkspaceAudit, slugify, updateWorkspaceDetails } from '../../lib/firestoreService.ts';
 import { canManageWorkspaceSettings } from '../../shared/constants.ts';
 import type { WorkspaceRole } from '../../shared/types.ts';
 
 export function TeamMembersView() {
-  const { activeWorkspace, activeRole, bundle, refreshBundle } = useApp();
+  const { activeWorkspace, activeRole, bundle, refreshBundle, refreshWorkspaces } = useApp();
   const [memberUid, setMemberUid] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<Exclude<WorkspaceRole, 'Owner'>>('Agent');
   const [error, setError] = useState<string | null>(null);
+  const [workspaceName, setWorkspaceName] = useState('');
+  const [workspaceIndustry, setWorkspaceIndustry] = useState('');
+  const [workspaceCountry, setWorkspaceCountry] = useState('');
+  const [savingWorkspace, setSavingWorkspace] = useState(false);
+  const [workspaceNotice, setWorkspaceNotice] = useState('');
+
+  useEffect(() => {
+    setWorkspaceName(activeWorkspace?.name || '');
+    setWorkspaceIndustry(activeWorkspace?.industry || '');
+    setWorkspaceCountry(activeWorkspace?.country || '');
+    setWorkspaceNotice('');
+  }, [activeWorkspace?.id, activeWorkspace?.name, activeWorkspace?.industry, activeWorkspace?.country]);
 
   if (!activeWorkspace) return null;
   const canManage = canManageWorkspaceSettings(activeRole);
+
+  const saveWorkspace = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const cleanName = workspaceName.trim();
+    if (!cleanName || !canManage) return;
+    setSavingWorkspace(true);
+    setError(null);
+    setWorkspaceNotice('');
+    try {
+      await updateWorkspaceDetails(activeWorkspace.id, {
+        name: cleanName,
+        slug: `${slugify(cleanName)}-${activeWorkspace.id.slice(-4)}`,
+        industry: workspaceIndustry.trim(),
+        country: workspaceCountry.trim().toUpperCase(),
+      });
+      await logWorkspaceAudit(activeWorkspace.id, 'workspace.updated', 'workspace', `Updated workspace details for ${cleanName}`, activeWorkspace.id);
+      await refreshWorkspaces();
+      setWorkspaceNotice('Workspace details saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Workspace details could not be saved.');
+    } finally {
+      setSavingWorkspace(false);
+    }
+  };
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,12 +96,8 @@ export function TeamMembersView() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-          Team Members &amp; Role-Based Access
-        </h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400">
-          Enforced at both Firestore Security Rules and backend API layers: Owner, Administrator, Developer, Agent, and Viewer.
-        </p>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">Workspace details</h1>
+        <p className="text-sm text-slate-600 dark:text-slate-400">Update this workspace and manage its members, roles and WhatsApp connection setup.</p>
       </div>
 
       {error && (
@@ -73,6 +105,34 @@ export function TeamMembersView() {
           {error}
         </div>
       )}
+
+      <form onSubmit={(event) => void saveWorkspace(event)} className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div><h2 className="text-sm font-semibold">Business details</h2><p className="mt-1 text-xs text-slate-500">These settings apply only to {activeWorkspace.name}.</p></div>
+        <div className="mt-4 grid gap-3 sm:grid-cols-3">
+          <label className="text-xs font-medium sm:col-span-1">Workspace name<input required minLength={2} maxLength={100} value={workspaceName} onChange={(event) => setWorkspaceName(event.target.value)} disabled={!canManage} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 disabled:opacity-60" /></label>
+          <label className="text-xs font-medium">Industry<input maxLength={80} value={workspaceIndustry} onChange={(event) => setWorkspaceIndustry(event.target.value)} disabled={!canManage} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 disabled:opacity-60" /></label>
+          <label className="text-xs font-medium">Country code<input maxLength={2} value={workspaceCountry} onChange={(event) => setWorkspaceCountry(event.target.value.toUpperCase())} disabled={!canManage} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm uppercase dark:border-slate-700 dark:bg-slate-950 disabled:opacity-60" /></label>
+        </div>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          {canManage && <button type="submit" disabled={savingWorkspace || !workspaceName.trim()} className="inline-flex items-center gap-2 rounded-lg bg-lime-400 px-4 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50"><Check className="h-4 w-4" />{savingWorkspace ? 'Saving…' : 'Save details'}</button>}
+          {workspaceNotice && <span role="status" className="text-xs text-emerald-700 dark:text-emerald-400">{workspaceNotice}</span>}
+          {!canManage && <span className="text-xs text-slate-500">Only workspace administrators can edit details.</span>}
+        </div>
+      </form>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-start gap-3"><span className="rounded-lg bg-lime-100 p-2 text-lime-800 dark:bg-lime-950/50 dark:text-lime-300"><Workflow className="h-4 w-4" /></span><div><h2 className="text-sm font-semibold">WhatsApp connection</h2><p className="mt-1 text-xs leading-5 text-slate-500">Connect this business to WhatsApp Cloud API. The guided setup is being prepared for Meta review approval.</p></div></div>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800"><div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold">Guided Meta setup</h3><span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-1 text-[10px] font-bold uppercase text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"><Clock3 className="h-3 w-3" />Coming soon</span></div><p className="mt-2 text-xs leading-5 text-slate-500">A step-by-step connection will let an authorized business admin select or register a WhatsApp number securely.</p><button type="button" disabled className="mt-3 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold opacity-50 dark:border-slate-700">Connect with Meta</button></div>
+          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800"><div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold">Manual setup</h3><span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-1 text-[10px] font-bold uppercase text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"><Clock3 className="h-3 w-3" />Coming soon</span></div><p className="mt-2 text-xs leading-5 text-slate-500">Manual business asset configuration will be available here after the setup flow is finalized.</p><button type="button" disabled className="mt-3 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold opacity-50 dark:border-slate-700">Set up manually</button></div>
+        </div>
+        <p className="mt-3 text-[11px] text-slate-500">External onboarding and Embedded Signup are not enabled.</p>
+      </section>
+
+      <div>
+        <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50">Workspace members</h2>
+        <p className="text-sm text-slate-600 dark:text-slate-400">Manage who can use this workspace and assign a workspace-level role.</p>
+      </div>
 
       {canManage && (
         <form

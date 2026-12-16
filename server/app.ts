@@ -116,7 +116,7 @@ export function createKonnectorApp() {
   app.get('/api/config/public', (_req, res) => {
     const vault = getVault();
     res.json({
-      apiBaseUrl: process.env.KONNECTOR_API_BASE_URL || 'https://api.konnector.example/v1',
+      apiBaseUrl: process.env.KONNECTOR_API_BASE_URL || 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1',
       metaGraphApiVersion: vault.platformConfig.metaGraphApiVersion,
       embeddedSignupEnabled: vault.platformConfig.embeddedSignupEnabled,
       billingEnabled: vault.platformConfig.billingEnabled,
@@ -127,7 +127,7 @@ export function createKonnectorApp() {
   });
 
   app.get('/api/openapi.json', (_req, res) => {
-    const baseUrl = process.env.KONNECTOR_API_BASE_URL || 'https://api.konnector.example/v1';
+    const baseUrl = process.env.KONNECTOR_API_BASE_URL || 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1';
     res.json(buildOpenApiSpec(baseUrl));
   });
 

@@ -1,7 +1,6 @@
 import React from 'react';
-import { CheckCircle2, ExternalLink, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, ShieldAlert } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
-import { PROVIDER_CATALOG } from '../../shared/constants.ts';
 import { isInternalMetaTestWorkspace, isVerifiedInternalMetaIntegration, selectWorkspaceWhatsAppIntegration } from '../../lib/internalMetaWorkspace.ts';
 
 interface IntegrationsViewProps {
@@ -84,33 +83,18 @@ export function IntegrationsView({ onOpenDocs }: IntegrationsViewProps) {
         </div>
       )}
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {PROVIDER_CATALOG.map((provider) => {
-          const count = bundle.integrations.filter((integration) => integration.provider === provider.id && integration.status === 'connected' &&
-            (integration.id !== 'internal_meta_test' || isVerifiedInternalMetaIntegration(activeWorkspace, integration))).length;
-          return (
-            <div key={provider.id} className="flex flex-col justify-between space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{provider.name}</h3>
-                  <span className={`text-xs font-medium ${provider.implemented && count ? 'text-emerald-700 dark:text-lime-400' : 'text-slate-500'}`}>
-                    {provider.implemented ? (count ? `Connected (${count})` : 'Not connected') : 'Coming soon'}
-                  </span>
-                </div>
-                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{provider.description}</p>
-                <div className="text-[11px] text-slate-500">{provider.capabilities.join(' · ')}</div>
-              </div>
-              <div className="flex items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
-                <span className="text-xs text-slate-500">{provider.id === 'whatsapp' && internalTestConnection
-                  ? 'Internal test connection · recipient restricted'
-                  : provider.implemented ? 'Customer connection setup is restricted' : 'Planned integration'}</span>
-                <button type="button" onClick={onOpenDocs} className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-emerald-700 dark:text-slate-400 dark:hover:text-lime-400">
-                  Docs <ExternalLink className="h-3 w-3" />
-                </button>
-              </div>
-            </div>
-          );
-        })}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">WhatsApp Business Cloud API</h2>
+            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">WhatsApp Cloud API connection status, number, and health for this workspace.</p>
+          </div>
+          <span className={`text-xs font-semibold ${internalTestConnection ? 'text-emerald-700 dark:text-lime-400' : 'text-slate-500'}`}>
+            {internalTestConnection ? 'Connected' : 'Not connected'}
+          </span>
+        </div>
+        {!internalTestConnection && <p className="mt-4 text-xs text-slate-500">Customer connection setup is currently restricted. Contact the Konnector team to request access. More integrations may be added in the future.</p>}
+        <button type="button" onClick={onOpenDocs} className="mt-4 text-xs font-medium text-emerald-700 underline dark:text-lime-400">WhatsApp API documentation</button>
       </div>
     </div>
   );

@@ -65,6 +65,8 @@ export interface Workspace {
   dataRetentionDays?: number;
   apiRateLimitPlan?: 'free' | 'starter' | 'growth' | 'enterprise';
   deletionStatus?: 'active' | 'deletion_requested';
+  billingAccountId?: string;
+  billingStatus?: 'setup_required' | 'active' | 'past_due' | 'suspended' | 'inactive';
   createdAt?: unknown;
   updatedAt?: unknown;
 }

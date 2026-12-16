@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, Shield, UserMinus, UserPlus } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
+import { getBakayiseCentralAuth } from '../../lib/bakayiseBroker.ts';
 
 type WorkspaceRole = 'Administrator' | 'Developer' | 'Agent' | 'Viewer';
 
@@ -47,9 +48,12 @@ export function MetaReviewWorkspaceAccess() {
     setError(null);
     setNotice(null);
     try {
+      const centralAuth = getBakayiseCentralAuth();
+      await centralAuth?.authStateReady();
+      const centralIdToken = await centralAuth?.currentUser?.getIdToken();
       const result = await apiFetch<{ action: string; member: Member }>(MEMBERS_ENDPOINT, {
         method: 'POST',
-        body: JSON.stringify({ identifier: identifier.trim(), role }),
+        body: JSON.stringify({ identifier: identifier.trim(), role, ...(centralIdToken ? { centralIdToken } : {}) }),
       });
       setNotice(result.action === 'unchanged'
         ? `${result.member.displayName} already has the ${role} role.`
@@ -93,7 +97,7 @@ export function MetaReviewWorkspaceAccess() {
           <p className="mt-1 max-w-3xl text-xs leading-5 text-slate-500 dark:text-slate-400">
             {data ? <><strong className="text-slate-700 dark:text-slate-200">{data.workspace.name}</strong> · <span className="font-mono">{data.workspace.id}</span></> : 'Loading canonical workspace…'}
           </p>
-          <p className="mt-2 max-w-3xl text-xs leading-5 text-slate-500 dark:text-slate-400">Grant only existing, email-verified Konnector Firebase accounts. This changes membership in this workspace only; it does not grant platform administrator access. Developer is the default role for template and integration operations. Administrator is limited to this workspace.</p>
+          <p className="mt-2 max-w-3xl text-xs leading-5 text-slate-500 dark:text-slate-400">Grant existing, email-verified Konnector accounts or verified Bakayise Central accounts. Central-only members are mapped to their broker Konnector UID; no product password or Auth account is created here. This grants a role in this workspace only, not platform administrator access. Developer is the default role for template and integration operations. Administrator is limited to this workspace.</p>
         </div>
         <button type="button" onClick={() => void load()} disabled={busy} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60 dark:border-white/10 dark:text-slate-200 dark:hover:bg-white/5">
           <RefreshCw className="h-3.5 w-3.5" /> Refresh members
@@ -104,7 +108,7 @@ export function MetaReviewWorkspaceAccess() {
       {notice && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs leading-5 text-emerald-900 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200">{notice}</div>}
 
       <form onSubmit={(event) => void grant(event)} className="grid gap-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-white/10 dark:bg-white/[0.025] sm:grid-cols-[minmax(0,1fr)_190px_auto] sm:items-end">
-        <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Existing account email or Firebase UID
+        <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Konnector or Bakayise account email / Firebase UID
           <input required value={identifier} onChange={(event) => setIdentifier(event.target.value)} autoComplete="off" placeholder="person@example.com or Firebase UID" className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-normal outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 dark:border-white/10 dark:bg-[#0b110e]" />
         </label>
         <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Workspace role
