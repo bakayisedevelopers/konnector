@@ -216,8 +216,15 @@ app.get('/api/admin/meta/embedded-signup/diagnostics', async (req, res) => {
   const appId = META_APP_ID;
   const v4ConfigId = process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '';
   const legacyHostedConfigId = META_HOSTED_CONFIGURATION_ID;
-  const configId = v4ConfigId || legacyHostedConfigId;
-  let configurationLookup: Record<string, unknown> = { status: 'not_checked' };
+  const configurationLookup: Record<string, unknown> = /^\d{5,32}$/.test(v4ConfigId)
+    ? {
+      status: 'configured_manual_dashboard_confirmation',
+      compatibility: 'Meta does not expose Login for Business configuration details through this Graph API endpoint. Confirm Embedded Signup v4 and session info version 3 in Meta Builder.',
+    }
+    : {
+      status: 'v4_configuration_missing',
+      compatibility: 'Set META_EMBEDDED_SIGNUP_V4_CONFIG_ID. The legacy hosted configuration ID is not used by the JavaScript SDK flow.',
+    };
   let webhookConfiguration: Record<string, unknown> = { status: 'not_checked' };
   const appSecret = await getRuntimeSecret('META_APP_SECRET');
   if (/^\d{5,32}$/.test(appId) && appSecret) {
@@ -226,19 +233,6 @@ app.get('/api/admin/meta/embedded-signup/diagnostics', async (req, res) => {
     catch (error) {
       const safe = sanitizeMetaError(error, [appSecret, `${appId}|${appSecret}`]);
       webhookConfiguration = { status: 'lookup_failed', category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode };
-    }
-    if (/^\d{5,32}$/.test(configId)) {
-      try {
-        const url = `https://graph.facebook.com/${version}/${appId}/login_configs?fields=id,name,login_type,config`;
-        const result = await metaGraphRequest<{ data?: Array<Record<string, unknown>> }>(url, `${appId}|${appSecret}`);
-        const match = (result.data || []).find((item) => String(item.id || '') === configId);
-        configurationLookup = match
-          ? { status: 'configuration_found', name: typeof match.name === 'string' ? match.name.slice(0, 120) : '', loginType: typeof match.login_type === 'string' ? match.login_type : 'unknown', compatibility: v4ConfigId ? 'configuration exists; confirm its Embedded Signup v4 launch config in Meta dashboard' : 'legacy hosted configuration only; not used by the JavaScript SDK flow' }
-          : { status: 'configuration_not_found_for_app', compatibility: 'not_supported_or_unavailable' };
-      } catch (error) {
-        const safe = sanitizeMetaError(error, [appSecret, `${appId}|${appSecret}`]);
-        configurationLookup = { status: 'lookup_failed', category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode };
-      }
     }
   }
   return res.json({
@@ -251,6 +245,8 @@ app.get('/api/admin/meta/embedded-signup/diagnostics', async (req, res) => {
     configurationIdConfigured: /^\d{5,32}$/.test(v4ConfigId),
     legacyHostedConfigurationIdConfigured: /^\d{5,32}$/.test(legacyHostedConfigId),
     graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION),
+    embeddedSignupVersion: 'v4',
+    sessionInfoVersion: '3',
     configurationLookup,
     webhookConfiguration,
     accessGrants: allowlistSnapshot.docs.map((snapshot) => ({

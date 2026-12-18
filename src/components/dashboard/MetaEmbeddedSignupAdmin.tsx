@@ -13,6 +13,8 @@ interface SignupDiagnostics {
   configurationIdConfigured: boolean;
   legacyHostedConfigurationIdConfigured: boolean;
   graphApiVersion: string;
+  embeddedSignupVersion: string;
+  sessionInfoVersion: string;
   configurationLookup: { status: string; compatibility?: string; loginType?: string; category?: string; httpStatus?: number; metaCode?: number; metaSubcode?: number; name?: string };
   webhookConfiguration: { status: string; callbackMatches?: boolean; requiredFields?: Record<string, boolean>; category?: string; httpStatus?: number; metaCode?: number; metaSubcode?: number };
   accessGrants: Array<{ id: string; uid: string; email: string; workspaceId: string; workspaceName: string; createdAt: string | null }>;
@@ -70,7 +72,7 @@ export function MetaEmbeddedSignupAdmin({ workspaces }: { workspaces: Workspace[
         {notice && <p role="status" className="mt-4 rounded-lg bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200">{notice}</p>}
         {data && <>
           <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            {[['Effective mode', data.effectiveMode], ['Meta App ID', data.appIdConfigured ? 'Configured' : 'Missing'], ['v4 signup config', data.configurationIdConfigured ? 'Configured' : 'Missing'], ['Meta app secret', data.appSecretAvailable ? 'Available server-side' : 'Missing'], ['Encryption key', data.encryptionKeyAvailable ? 'Available server-side' : 'Missing'], ['Graph API', data.graphApiVersion]].map(([label, value]) => <div key={label} className="rounded-lg border border-slate-200 p-3 dark:border-white/10"><p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">{label}</p><p className="mt-1 text-xs font-semibold">{value}</p></div>)}
+            {[['Effective mode', data.effectiveMode], ['Meta App ID', data.appIdConfigured ? 'Configured' : 'Missing'], ['Embedded Signup', data.embeddedSignupVersion], ['Session info', data.sessionInfoVersion], ['v4 signup config', data.configurationIdConfigured ? 'Configured' : 'Missing'], ['Meta app secret', data.appSecretAvailable ? 'Available server-side' : 'Missing'], ['Encryption key', data.encryptionKeyAvailable ? 'Available server-side' : 'Missing'], ['Graph API', data.graphApiVersion]].map(([label, value]) => <div key={label} className="rounded-lg border border-slate-200 p-3 dark:border-white/10"><p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">{label}</p><p className="mt-1 text-xs font-semibold">{value}</p></div>)}
           </div>
           <p className="mt-2 text-[10px] text-slate-500">Legacy hosted config: {data.legacyHostedConfigurationIdConfigured ? 'configured, not used by the JS SDK flow' : 'not configured'}</p>
           <div className="mt-3 rounded-lg border border-slate-200 p-3 text-xs dark:border-white/10"><p className="font-semibold">Meta configuration lookup: {data.configurationLookup.status.replaceAll('_', ' ')}</p><p className="mt-1 text-[11px] leading-5 text-slate-500">{data.configurationLookup.compatibility || 'The current configuration has not been checked against Meta.'} {data.configurationLookup.loginType ? `Login type: ${data.configurationLookup.loginType}.` : ''}</p>{data.configurationLookup.category && <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">Meta error {data.configurationLookup.metaCode ?? '—'} / {data.configurationLookup.metaSubcode ?? '—'} · {data.configurationLookup.category}</p>}</div>

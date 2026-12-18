@@ -8,6 +8,7 @@ import { MAX_WHATSAPP_MEDIA_BYTES, messageTypeForMime, metaMediaPayload, validat
 import { createSignupState, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, hashSignupState, hasRequiredEmbeddedSignupScopes, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers } from '../functions/src/metaJsSignup.js';
 import { hasCurrentWhatsAppConsent } from '../functions/src/consent.js';
 import { extractGrantedPermissions, maskE164, normalizeE164, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from '../functions/src/metaInternalTest.js';
+import { createMetaEmbeddedSignupLoginOptions } from '../src/lib/metaEmbeddedSignupLaunch.ts';
 
 class MemoryFirestore {
   readonly records = new Map<string, Record<string, unknown>>();
@@ -30,6 +31,16 @@ class MemoryFirestore {
 }
 
 describe('Phase 2 Meta/API helpers', () => {
+  it('launches the verified Embedded Signup v4 configuration with session info version 3', () => {
+    expect(createMetaEmbeddedSignupLoginOptions('3153347924997522')).toEqual({
+      config_id: '3153347924997522',
+      response_type: 'code',
+      override_default_response_type: true,
+      extras: { setup: {}, version: 'v4', sessionInfoVersion: '3' },
+    });
+    expect(() => createMetaEmbeddedSignupLoginOptions('not-a-config')).toThrow();
+  });
+
   it('validates isolated internal Meta test assets and returns only sanitized diagnostics', () => {
     const input = validateInternalMetaTestInput({
       wabaId: '123456', phoneNumberId: '654321', testPhoneNumber: '+27 82 123 4567',

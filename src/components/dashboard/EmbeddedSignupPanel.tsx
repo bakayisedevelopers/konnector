@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, LoaderCircle, Phone, RefreshCw, ShieldCheck, Workflow } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
+import { createMetaEmbeddedSignupLoginOptions } from '../../lib/metaEmbeddedSignupLaunch.ts';
 
 type MetaSdkResponse = { authResponse?: { code?: string }; error?: { message?: string } };
 type MetaSdk = {
@@ -158,7 +159,7 @@ export function EmbeddedSignupPanel() {
         if (!parsed) return;
         if (parsed.kind === 'cancelled') return fail('Meta signup was cancelled.');
         if (parsed.kind === 'unsupported') return fail('This flow does not support WhatsApp Business app coexistence or number migration. No Konnector connection was created.');
-        if (parsed.kind === 'error') return fail('Meta could not complete WhatsApp signup. Check the Meta configuration and try again.');
+        if (parsed.kind === 'error') return fail('Meta did not authorize WhatsApp signup. Check the app verification and access status in Meta. No Konnector connection was created.');
         account = parsed.account; complete();
       };
       const timer = window.setTimeout(() => fail('Meta signup timed out. Start again when you are ready.'), 120_000);
@@ -166,8 +167,8 @@ export function EmbeddedSignupPanel() {
       signupCleanupRef.current = cleanup;
       sdk.login((response) => {
         if (response.authResponse?.code) { code = response.authResponse.code; complete(); }
-        else if (response.error?.message) fail('Meta sign-in was not completed.');
-      }, { config_id: signupSession.configId, response_type: 'code', override_default_response_type: true, extras: { setup: {} } });
+        else fail('Meta authorization was cancelled or could not be completed. No Konnector connection was created.');
+      }, createMetaEmbeddedSignupLoginOptions(signupSession.configId));
     });
     void resultPromise.then(async (result) => {
       let completed: { data: { status: string; phones?: PhoneChoice[]; action?: string; phoneNumberId?: string; message: string } };
