@@ -5,7 +5,7 @@ import { metaGraphRequest, normalizeMetaTemplate, validateTemplateDraft } from '
 import { planTemplateReconciliation } from '../functions/src/templateReconciliation.js';
 import { extractMetaChanges } from '../functions/src/metaHostedSignup.js';
 import { MAX_WHATSAPP_MEDIA_BYTES, messageTypeForMime, metaMediaPayload, validateWhatsAppMedia } from '../functions/src/metaMedia.js';
-import { createSignupState, exchangeEmbeddedSignupCode, hashSignupState, signupStateIsUsable, validateSignupIdentifiers } from '../functions/src/metaJsSignup.js';
+import { createSignupState, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, hashSignupState, hasRequiredEmbeddedSignupScopes, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers } from '../functions/src/metaJsSignup.js';
 import { hasCurrentWhatsAppConsent } from '../functions/src/consent.js';
 import { extractGrantedPermissions, maskE164, normalizeE164, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from '../functions/src/metaInternalTest.js';
 
@@ -159,17 +159,80 @@ describe('Phase 2 Meta/API helpers', () => {
     const { state, stateHash } = createSignupState();
     expect(stateHash).toBe(hashSignupState(state));
     expect(state.length).toBeGreaterThanOrEqual(40);
-    expect(signupStateIsUsable({ status: 'pending', expiresAt: { toMillis: () => 2_000 } }, 1_000)).toBe(true);
+    expect(signupStateIsUsable({ status: 'awaiting_authorization', expiresAt: { toMillis: () => 2_000 } }, 1_000)).toBe(true);
+    expect(signupStateIsUsable({ status: 'awaiting_authorization', expiresAt: { toMillis: () => 1_000 } }, 1_000)).toBe(false);
+    expect(signupStateIsUsable({ status: 'processing', expiresAt: { toMillis: () => 2_000 } }, 1_000)).toBe(false);
     expect(signupStateIsUsable({ status: 'completed', expiresAt: { toMillis: () => 2_000 } }, 1_000)).toBe(false);
     expect(validateSignupIdentifiers({ wabaId: '123', phoneNumberId: '456', businessId: '789' })).toMatchObject({ wabaId: '123', phoneNumberId: '456' });
+    expect(validateSignupIdentifiers({ waba_id: '123', phone_number_id: '456', business_id: '789' })).toMatchObject({ wabaId: '123', phoneNumberId: '456' });
     expect(() => validateSignupIdentifiers({ wabaId: '../bad', phoneNumberId: '456' })).toThrow();
+    expect(() => validateSignupIdentifiers({ waba_id: '123', waba_ids: ['123', '456'] })).toThrow(/Multiple WhatsApp accounts/);
+    expect(isEmbeddedSignupTestWorkspace({ isReviewWorkspace: true, environmentMode: 'test', status: 'active' })).toBe(true);
+    expect(isEmbeddedSignupTestWorkspace({ isReviewWorkspace: true, environmentMode: 'production', status: 'active' })).toBe(false);
+    expect(hasRequiredEmbeddedSignupScopes(['whatsapp_business_management', 'whatsapp_business_messaging'])).toBe(true);
+    expect(hasRequiredEmbeddedSignupScopes(['whatsapp_business_messaging'])).toBe(false);
+    expect(parseEmbeddedSignupMessage('https://www.facebook.com', JSON.stringify({ type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH', data: { waba_id: '123', phone_number_id: '456' } }))).toMatchObject({ kind: 'finished', account: { wabaId: '123', phoneNumberId: '456' } });
+    expect(parseEmbeddedSignupMessage('https://evilfacebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH', data: { waba_id: '123' } })).toBeNull();
+    expect(parseEmbeddedSignupMessage('https://www.facebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING', data: { waba_id: '123' } })).toMatchObject({ kind: 'unsupported' });
+    expect(validateRegistrationPin('123456')).toBe('123456');
+    expect(() => validateRegistrationPin('12345')).toThrow();
     let requested = '';
     const mockedFetch = (async (url: string | URL | Request) => {
       requested = String(url);
       return new Response(JSON.stringify({ access_token: 'synthetic-customer-access-token' }), { status: 200 });
     }) as typeof fetch;
-    const accessToken = await exchangeEmbeddedSignupCode('1234567', 'synthetic-app-secret', 'synthetic-code-12345', 'https://example.test/callback', 'v22.0', mockedFetch);
-    expect(accessToken).toBe('synthetic-customer-access-token');
+    const exchange = await exchangeEmbeddedSignupCode('1234567', 'synthetic-app-secret', 'synthetic-code-12345', 'v27.0', mockedFetch);
+    expect(exchange.accessToken).toBe('synthetic-customer-access-token');
     expect(new URL(requested).searchParams.get('client_secret')).toBe('synthetic-app-secret');
+    expect(new URL(requested).searchParams.get('redirect_uri')).toBeNull();
+  });
+
+  it('validates token application, exact WhatsApp scopes, and both token expiry clocks', () => {
+    const info = { is_valid: true, app_id: '12345', scopes: ['whatsapp_business_management'], granular_scopes: [{ scope: 'whatsapp_business_messaging' }], expires_at: 5000, data_access_expires_at: 6000 };
+    expect(validateEmbeddedSignupTokenInfo(info, '12345', 1000)).toEqual({ scopes: ['whatsapp_business_management', 'whatsapp_business_messaging'], expiresAtSeconds: 5000, dataAccessExpiresAtSeconds: 6000 });
+    expect(() => validateEmbeddedSignupTokenInfo({ ...info, app_id: 'other' }, '12345', 1000)).toThrow();
+    expect(() => validateEmbeddedSignupTokenInfo({ ...info, expires_at: 1 }, '12345', 1000)).toThrow();
+    expect(() => validateEmbeddedSignupTokenInfo({ ...info, data_access_expires_at: 1 }, '12345', 1000)).toThrow();
+    expect(() => validateEmbeddedSignupTokenInfo({ ...info, scopes: ['whatsapp_business_management'], granular_scopes: [] }, '12345', 1000)).toThrow();
+  });
+
+  it('uses the Embedded Signup Graph version independently of the legacy general API version', () => {
+    expect(embeddedSignupGraphVersion(undefined)).toBe('v27.0');
+    expect(embeddedSignupGraphVersion('v26.0')).toBe('v26.0');
+    expect(embeddedSignupGraphVersion('not-a-version')).toBe('v27.0');
+  });
+
+  it('does not repeat provider registration and requires confirmed Meta phone state', () => {
+    expect(metaPhoneRegistrationAction({ status: 'CONNECTED', code_verification_status: 'VERIFIED' })).toBe('ready');
+    expect(metaPhoneRegistrationAction({ status: 'PENDING', code_verification_status: 'VERIFIED' })).toBe('register_number');
+    expect(metaPhoneRegistrationAction({ status: 'PENDING', code_verification_status: 'VERIFIED' }, true)).toBe('registration_pending');
+    expect(metaPhoneRegistrationAction({ status: 'CONNECTED', code_verification_status: 'NOT_VERIFIED' })).toBe('number_verification_required');
+    expect(metaPhoneRegistrationAction({ status: 'MIGRATED', code_verification_status: 'VERIFIED' })).toBe('number_verification_required');
+  });
+
+  it('routes WABA-level template events to one tenant even when its workspace has several phone integrations', () => {
+    expect(uniqueMetaAssetWorkspace([
+      { workspaceId: 'workspace-a', integrationId: 'phone-a' },
+      { workspaceId: 'workspace-a', integrationId: 'phone-b' },
+    ])).toBe('workspace-a');
+    expect(uniqueMetaAssetWorkspace([
+      { workspaceId: 'workspace-a', integrationId: 'phone-a' },
+      { workspaceId: 'workspace-b', integrationId: 'phone-b' },
+    ])).toBeNull();
+    expect(uniqueMetaAssetWorkspace([])).toBeNull();
+  });
+
+  it('enforces one active phone binding across tenants while allowing one WABA to serve numbers in the same workspace', () => {
+    const intent = { workspaceId: 'workspace-a', integrationId: 'phone-b', stateHash: 'state-b' };
+    expect(metaPhoneBindingConflicts({ status: 'active', workspaceId: 'workspace-a', integrationId: 'phone-b' }, intent)).toBe(false);
+    expect(metaPhoneBindingConflicts({ status: 'active', workspaceId: 'workspace-b', integrationId: 'phone-a' }, intent)).toBe(true);
+    expect(metaPhoneBindingConflicts({ status: 'reserved', workspaceId: 'workspace-b', integrationId: 'phone-a', stateHash: 'state-a', expiresAt: 5000 }, intent, 1000)).toBe(true);
+    expect(metaPhoneBindingConflicts({ status: 'reserved', workspaceId: 'workspace-b', integrationId: 'phone-a', stateHash: 'state-a', expiresAt: 500 }, intent, 1000)).toBe(false);
+    expect(metaWabaBindingConflicts({ status: 'active', workspaceId: 'workspace-b' }, 'workspace-a')).toBe(true);
+    expect(metaWabaBindingConflicts({ status: 'reserved', workspaceId: 'workspace-a', expiresAt: 5000 }, 'workspace-a', 1000)).toBe(false);
+    expect(isActiveMetaPhoneBindingFor({ status: 'active', workspaceId: 'workspace-a', integrationId: 'phone-b' }, 'workspace-a', 'phone-b')).toBe(true);
+    expect(isActiveMetaPhoneBindingFor({ status: 'active', workspaceId: 'workspace-b', integrationId: 'phone-b' }, 'workspace-a', 'phone-b')).toBe(false);
+    expect(shouldPreserveExistingEmbeddedIntegration({ onboardingMethod: 'embedded_signup', status: 'connected', hasStoredCredentials: true })).toBe(true);
+    expect(shouldPreserveExistingEmbeddedIntegration({ onboardingMethod: 'embedded_signup', status: 'configuring_webhooks', hasStoredCredentials: false })).toBe(false);
   });
 });

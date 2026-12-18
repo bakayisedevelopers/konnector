@@ -28,6 +28,7 @@ import { DEFAULT_PRICING_MATRIX } from '../../shared/constants.ts';
 import type { PlatformConfig, ProviderPricing, Workspace } from '../../shared/types.ts';
 import { MetaTestDiagnostics } from './MetaTestDiagnostics.tsx';
 import { MetaReviewWorkspaceAccess } from './MetaReviewWorkspaceAccess.tsx';
+import { MetaEmbeddedSignupAdmin } from './MetaEmbeddedSignupAdmin.tsx';
 
 interface AdminServerOverview {
   platformConfig: PlatformConfig;
@@ -42,6 +43,7 @@ const NAV_ITEMS: Array<{ id: string; label: string; icon: LucideIcon }> = [
   { id: 'meta-test', label: 'WhatsApp test lab', icon: Wifi },
   { id: 'workspaces', label: 'Workspaces', icon: Building2 },
   { id: 'platform-settings', label: 'Platform settings', icon: Settings2 },
+  { id: 'embedded-signup', label: 'Embedded Signup', icon: Wifi },
   { id: 'pricing', label: 'Pricing', icon: CircleDollarSign },
 ];
 
@@ -427,6 +429,11 @@ export function SuperAdminView() {
                   <button type="submit" disabled={savingFlags} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-slate-700 disabled:cursor-wait disabled:opacity-60 dark:bg-lime-300 dark:text-slate-950 dark:hover:bg-lime-200">{savingFlags ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />} Save platform settings</button>
                 </div>
               </form>
+            </section>
+
+            <section id="embedded-signup" className="scroll-mt-28">
+              <SectionHeading eyebrow="Meta connection lifecycle" title="Embedded Signup" description="Review server readiness, control internal test access, and inspect sanitized signup session stages. Production onboarding stays gated." icon={Wifi} />
+              <MetaEmbeddedSignupAdmin workspaces={fsWorkspaces} />
             </section>
 
             <section id="pricing" className="scroll-mt-28 pb-8">

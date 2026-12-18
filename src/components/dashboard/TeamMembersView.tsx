@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Clock3, Plus, Trash2, Users, Workflow } from 'lucide-react';
+import { Check, Plus, Trash2, Users, Workflow } from 'lucide-react';
 import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { db } from '../../lib/firebase.ts';
 import { logWorkspaceAudit, slugify, updateWorkspaceDetails } from '../../lib/firestoreService.ts';
 import { canManageWorkspaceSettings } from '../../shared/constants.ts';
 import type { WorkspaceRole } from '../../shared/types.ts';
+import { EmbeddedSignupPanel } from './EmbeddedSignupPanel.tsx';
 
 export function TeamMembersView() {
   const { activeWorkspace, activeRole, bundle, refreshBundle, refreshWorkspaces } = useApp();
@@ -120,13 +121,11 @@ export function TeamMembersView() {
         </div>
       </form>
 
+      <EmbeddedSignupPanel />
+
       <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-start gap-3"><span className="rounded-lg bg-lime-100 p-2 text-lime-800 dark:bg-lime-950/50 dark:text-lime-300"><Workflow className="h-4 w-4" /></span><div><h2 className="text-sm font-semibold">WhatsApp connection</h2><p className="mt-1 text-xs leading-5 text-slate-500">Connect this business to WhatsApp Cloud API. The guided setup is being prepared for Meta review approval.</p></div></div>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800"><div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold">Guided Meta setup</h3><span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-1 text-[10px] font-bold uppercase text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"><Clock3 className="h-3 w-3" />Coming soon</span></div><p className="mt-2 text-xs leading-5 text-slate-500">A step-by-step connection will let an authorized business admin select or register a WhatsApp number securely.</p><button type="button" disabled className="mt-3 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold opacity-50 dark:border-slate-700">Connect with Meta</button></div>
-          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800"><div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold">Manual setup</h3><span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-1 text-[10px] font-bold uppercase text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"><Clock3 className="h-3 w-3" />Coming soon</span></div><p className="mt-2 text-xs leading-5 text-slate-500">Manual business asset configuration will be available here after the setup flow is finalized.</p><button type="button" disabled className="mt-3 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold opacity-50 dark:border-slate-700">Set up manually</button></div>
-        </div>
-        <p className="mt-3 text-[11px] text-slate-500">External onboarding and Embedded Signup are not enabled.</p>
+        <div className="flex items-start gap-3"><span className="rounded-lg bg-slate-100 p-2 text-slate-700 dark:bg-slate-800 dark:text-slate-300"><Workflow className="h-4 w-4" /></span><div><h2 className="text-sm font-semibold">Manual WhatsApp setup</h2><p className="mt-1 text-xs leading-5 text-slate-500">Manual business asset configuration remains a separate connection method. It is available to authorized support administrators and does not share credentials with Embedded Signup.</p></div></div>
+        <p className="mt-3 text-[11px] text-slate-500">Customer self-service manual credential entry remains disabled to keep Meta credentials server-side.</p>
       </section>
 
       <div>

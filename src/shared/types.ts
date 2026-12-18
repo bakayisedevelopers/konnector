@@ -322,6 +322,7 @@ export interface PublicRuntimeConfig {
   apiBaseUrl: string;
   metaGraphApiVersion: string;
   embeddedSignupEnabled: boolean;
+  embeddedSignupMode: 'disabled' | 'internal_testing' | 'production';
   billingEnabled: boolean;
   aiAgentsEnabled: boolean;
   metaAppIdConfigured: boolean;

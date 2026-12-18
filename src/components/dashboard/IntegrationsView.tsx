@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, ShieldAlert, Unplug } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext.tsx';
 import { isInternalMetaTestWorkspace, isVerifiedInternalMetaIntegration, selectWorkspaceWhatsAppIntegration } from '../../lib/internalMetaWorkspace.ts';
 
@@ -8,13 +8,22 @@ interface IntegrationsViewProps {
 }
 
 export function IntegrationsView({ onOpenDocs }: IntegrationsViewProps) {
-  const { activeWorkspace, bundle, isSuperAdmin, verifiedInternalMetaWorkspaces, setActiveWorkspaceId } = useApp();
+  const { activeWorkspace, activeRole, apiFetch, bundle, isSuperAdmin, refreshBundle, verifiedInternalMetaWorkspaces, setActiveWorkspaceId } = useApp();
   if (!activeWorkspace) return null;
   const whatsappConnections = bundle.integrations.filter((item) => item.provider === 'whatsapp');
   const internalTestConnection = selectWorkspaceWhatsAppIntegration(activeWorkspace, whatsappConnections);
   const isReviewWorkspace = isInternalMetaTestWorkspace(activeWorkspace);
   const canonicalTestWorkspace = verifiedInternalMetaWorkspaces.length === 1 && verifiedInternalMetaWorkspaces[0].id !== activeWorkspace.id
     ? verifiedInternalMetaWorkspaces[0] : null;
+  const disconnect = async (integrationId: string, label: string) => {
+    if (!window.confirm(`Disconnect ${label} from this workspace? This only removes Konnector's stored authorization. It does not delete or deregister the Meta business assets or messages.`)) return;
+    try {
+      await apiFetch(`/api/workspaces/${encodeURIComponent(activeWorkspace.id)}/integrations/${encodeURIComponent(integrationId)}/disconnect`, { method: 'POST', body: JSON.stringify({}) });
+      await refreshBundle();
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'The WhatsApp connection could not be disconnected.');
+    }
+  };
 
   return (
     <div className="space-y-8">
@@ -76,6 +85,7 @@ export function IntegrationsView({ onOpenDocs }: IntegrationsViewProps) {
                   <div>Health: {connection.healthStatus || 'unknown'}</div>
                 </div>
                 {connection.mode === 'test' && <p className="text-xs text-slate-500">Internal test connection. Test sends are limited to the platform administrator’s allowlist.</p>}
+                {connection.onboardingMethod === 'embedded_signup' && ['Owner', 'Administrator'].includes(String(activeRole)) && <button type="button" onClick={() => void disconnect(connection.id, connection.label)} className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/30"><Unplug className="h-3.5 w-3.5" />Disconnect Konnector</button>}
               </div>
               );
             })}

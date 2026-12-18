@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { signInWithCustomToken, signOut, updateCurrentUser } from 'firebase/auth';
-import { ArrowLeft, CheckCircle2, LoaderCircle, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, LoaderCircle, ShieldCheck } from 'lucide-react';
 import { auth } from '../lib/firebase.ts';
 import {
   BAKAYISE_PRODUCT_ID,
@@ -179,17 +179,14 @@ export function BakayiseCallbackView({ onComplete, onNeedsExistingAccountLink, o
         <BrandMark />
       </header>
       <section className="w-full max-w-md mx-auto my-12 rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        {status === 'working' && <LoaderCircle className="mx-auto h-8 w-8 animate-spin text-lime-600" />}
-        {status === 'complete' && <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-600" />}
+        {status !== 'error' && <LoaderCircle className="mx-auto h-8 w-8 animate-spin text-lime-600" />}
         {status === 'error' && <ShieldCheck className="mx-auto h-9 w-9 text-amber-600" />}
         <h1 className="mt-5 text-xl font-bold text-slate-900 dark:text-white">
-          {status === 'working' ? 'Finishing account access' : status === 'complete' ? 'You’re signed in' : 'Could not complete account access'}
+          {status === 'error' ? 'Sign-in issue' : 'Signing in'}
         </h1>
-        {status === 'working' && <p className="mt-2 text-sm text-slate-500">Konnector is checking the one-use code and establishing the Central and product sessions.</p>}
         {status === 'error' && <p role="alert" className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-300">{error}</p>}
         {status === 'error' && <button type="button" onClick={onBack} className="mt-6 inline-flex items-center justify-center gap-2 rounded-lg bg-lime-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-lime-300"><ArrowLeft className="h-4 w-4" />Return to Konnector</button>}
       </section>
-      <footer className="max-w-6xl w-full mx-auto text-center text-xs text-slate-500">Bakayise account · Konnector workspace permissions remain product-specific</footer>
     </main>
   );
 }

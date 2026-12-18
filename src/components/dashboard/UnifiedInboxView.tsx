@@ -338,7 +338,7 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
 
       <div className="grid min-h-0 flex-1 w-full min-w-0 max-w-full grid-cols-1 grid-rows-[minmax(120px,0.38fr)_minmax(0,1fr)] overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:grid-rows-1 lg:grid-cols-[minmax(240px,0.85fr)_minmax(0,2fr)]">
         {/* Conversation List */}
-        <div className="flex min-h-0 min-w-0 flex-col border-b border-slate-200 dark:border-slate-800 lg:border-b-0 lg:border-r">
+        <div className="flex min-h-0 max-h-[280px] min-w-0 flex-col border-b border-slate-200 dark:border-slate-800 lg:max-h-none lg:border-b-0 lg:border-r">
           <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
             <input
               type="search"

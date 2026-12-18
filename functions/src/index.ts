@@ -33,7 +33,7 @@ import { metaGraphRequest, normalizeMetaTemplate, sanitizeTemplateProviderText, 
 import { billingAccountWorkspaceCollectionPath, isSuccessfulPaystackCharge, monthWindowInSouthAfrica, PAYG_MESSAGE_RATES_CENTS, paystackRequest, PaystackRequestError, previousMonthWindowInSouthAfrica, summarizeBillableMessages, summarizeOutstandingInvoices, timestampMillis } from './paygBilling.js';
 import { planTemplateReconciliation, type ExistingTemplateRecord, type ProviderTemplateIdentity } from './templateReconciliation.js';
 import { messageTypeForMime, validateWhatsAppMedia } from './metaMedia.js';
-import { createSignupState, exchangeEmbeddedSignupCode, hashSignupState, signupStateIsUsable, validateSignupIdentifiers } from './metaJsSignup.js';
+import { createSignupState, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, graphVersionOrDefault, hashSignupState, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, normalizeEmbeddedSignupMode, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers } from './metaJsSignup.js';
 import { hasCurrentWhatsAppConsent } from './consent.js';
 import { extractGrantedPermissions, INTERNAL_META_TEST_CONFIG_PATH, INTERNAL_META_TEST_INTEGRATION_ID, internalMetaConfigMatchesDocuments, internalMetaTestDocumentPaths, isCanonicalInternalMetaTestAsset, maskE164, normalizeE164, resolveInternalMetaWebhookTarget, resolveVerifiedInternalMetaBinding, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from './metaInternalTest.js';
 import { CANONICAL_META_REVIEW_WORKSPACE_ID, isCanonicalMetaReviewWorkspace, isEligibleExistingAuthUser, isMetaReviewMemberRole, metaReviewMembershipAuditAction, parseMetaReviewMemberIdentifier } from './metaReviewMembership.js';
@@ -44,6 +44,12 @@ initializeApp();
 const db = getFirestore();
 const CENTRAL_PROJECT_ID = 'bakayise-company';
 const CENTRAL_VERIFIER_APP_NAME = 'bakayise-central-token-verifier';
+// Public application identifier for the existing Konnector Meta app. Credentials
+// remain in Secret Manager; this value is not a secret.
+const META_APP_ID = process.env.META_APP_ID || '1477296877844693';
+// This is the previously supplied hosted-flow configuration. It is inspected for
+// diagnostics only and is never passed to the JavaScript SDK popup.
+const META_HOSTED_CONFIGURATION_ID = process.env.META_EMBEDDED_SIGNUP_CONFIG_ID || '3153347924997522';
 const centralVerifierApp = getApps().find((app) => app.name === CENTRAL_VERIFIER_APP_NAME)
   || initializeApp({ projectId: CENTRAL_PROJECT_ID }, CENTRAL_VERIFIER_APP_NAME);
 const tasksClient = new CloudTasksClient();
@@ -101,11 +107,12 @@ app.get('/api/config/public', (_req, res) => {
     res.json({
       apiBaseUrl: 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1',
       metaGraphApiVersion: process.env.META_GRAPH_API_VERSION || config.metaGraphApiVersion || 'v22.0',
-      embeddedSignupEnabled: false,
+      embeddedSignupEnabled: normalizeEmbeddedSignupMode(config.metaEmbeddedSignupMode) === 'internal_testing' && embeddedSignupServerGatesOpen(),
+      embeddedSignupMode: normalizeEmbeddedSignupMode(config.metaEmbeddedSignupMode),
       billingEnabled: Boolean(config.billingEnabled),
       aiAgentsEnabled: Boolean(config.aiAgentsEnabled),
-      metaAppIdConfigured: /^\d{5,32}$/.test(process.env.META_APP_ID || ''),
-      embeddedSignupConfigIdConfigured: /^\d{5,32}$/.test(process.env.META_EMBEDDED_SIGNUP_CONFIG_ID || ''),
+      metaAppIdConfigured: /^\d{5,32}$/.test(META_APP_ID),
+      embeddedSignupConfigIdConfigured: /^\d{5,32}$/.test(process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || ''),
     });
   });
 });
@@ -184,6 +191,145 @@ app.post('/api/admin/flags', async (req, res) => {
   };
   await db.doc('platform_config/global').set(platformConfig, { merge: true });
   return res.json({ platformConfig: { ...platformConfig, updatedAt: new Date().toISOString() } });
+});
+
+const EMBEDDED_SIGNUP_ACCESS_COLLECTION = 'meta_embedded_signup_access';
+const embeddedSignupAccessId = (uid: string, workspaceId: string) => crypto.createHash('sha256').update(`${uid}:${workspaceId}`).digest('hex');
+
+app.get('/api/admin/meta/embedded-signup/diagnostics', async (req, res) => {
+  if (!await requirePlatformAdmin(req, res)) return;
+  const [configSnapshot, allowlistSnapshot, sessionsSnapshot, connectionsSnapshot] = await Promise.all([
+    db.doc('platform_config/global').get(),
+    db.collection(EMBEDDED_SIGNUP_ACCESS_COLLECTION).orderBy('createdAt', 'desc').limit(100).get(),
+    db.collection('meta_js_signup_sessions').orderBy('createdAt', 'desc').limit(25).get(),
+    db.collectionGroup('integrations').where('onboardingMethod', '==', 'embedded_signup').limit(100).get(),
+  ]);
+  const config = configSnapshot.data() || {};
+  const mode = normalizeEmbeddedSignupMode(config.metaEmbeddedSignupMode);
+  const envGates = {
+    jsSignupEnabled: process.env.META_JS_ES_ENABLED === 'true',
+    internalTestEnabled: process.env.META_INTERNAL_ES_ENABLED === 'true',
+    featureFlagEnabled: process.env.FEATURE_EMBEDDED_SIGNUP === 'true',
+    productionEnabled: false,
+    appReviewApproved: false,
+  };
+  const appId = META_APP_ID;
+  const v4ConfigId = process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '';
+  const legacyHostedConfigId = META_HOSTED_CONFIGURATION_ID;
+  const configId = v4ConfigId || legacyHostedConfigId;
+  let configurationLookup: Record<string, unknown> = { status: 'not_checked' };
+  let webhookConfiguration: Record<string, unknown> = { status: 'not_checked' };
+  const appSecret = await getRuntimeSecret('META_APP_SECRET');
+  if (/^\d{5,32}$/.test(appId) && appSecret) {
+    const version = embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION);
+    try { webhookConfiguration = await readMetaEmbeddedWebhookReadiness(appId, version); }
+    catch (error) {
+      const safe = sanitizeMetaError(error, [appSecret, `${appId}|${appSecret}`]);
+      webhookConfiguration = { status: 'lookup_failed', category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode };
+    }
+    if (/^\d{5,32}$/.test(configId)) {
+      try {
+        const url = `https://graph.facebook.com/${version}/${appId}/login_configs?fields=id,name,login_type,config`;
+        const result = await metaGraphRequest<{ data?: Array<Record<string, unknown>> }>(url, `${appId}|${appSecret}`);
+        const match = (result.data || []).find((item) => String(item.id || '') === configId);
+        configurationLookup = match
+          ? { status: 'configuration_found', name: typeof match.name === 'string' ? match.name.slice(0, 120) : '', loginType: typeof match.login_type === 'string' ? match.login_type : 'unknown', compatibility: v4ConfigId ? 'configuration exists; confirm its Embedded Signup v4 launch config in Meta dashboard' : 'legacy hosted configuration only; not used by the JavaScript SDK flow' }
+          : { status: 'configuration_not_found_for_app', compatibility: 'not_supported_or_unavailable' };
+      } catch (error) {
+        const safe = sanitizeMetaError(error, [appSecret, `${appId}|${appSecret}`]);
+        configurationLookup = { status: 'lookup_failed', category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode };
+      }
+    }
+  }
+  return res.json({
+    mode,
+    effectiveMode: mode === 'internal_testing' && embeddedSignupServerGatesOpen() ? 'internal_testing' : 'disabled',
+    envGates,
+    appIdConfigured: /^\d{5,32}$/.test(appId),
+    appSecretAvailable: Boolean(appSecret),
+    encryptionKeyAvailable: Boolean(await getRuntimeSecret('KONNECTOR_MASTER_KEY')),
+    configurationIdConfigured: /^\d{5,32}$/.test(v4ConfigId),
+    legacyHostedConfigurationIdConfigured: /^\d{5,32}$/.test(legacyHostedConfigId),
+    graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION),
+    configurationLookup,
+    webhookConfiguration,
+    accessGrants: allowlistSnapshot.docs.map((snapshot) => ({
+      id: snapshot.id, uid: String(snapshot.get('uid') || ''), email: String(snapshot.get('email') || ''),
+      workspaceId: String(snapshot.get('workspaceId') || ''), workspaceName: String(snapshot.get('workspaceName') || ''),
+      createdAt: snapshot.get('createdAt')?.toDate?.()?.toISOString?.() || null,
+    })),
+    sessions: sessionsSnapshot.docs.map((snapshot) => ({
+      status: String(snapshot.get('status') || 'unknown'), workspaceId: String(snapshot.get('workspaceId') || ''),
+      userUid: String(snapshot.get('userUid') || ''), stage: String(snapshot.get('stage') || ''),
+      errorCategory: typeof snapshot.get('errorCategory') === 'string' ? snapshot.get('errorCategory') : null,
+      httpStatus: typeof snapshot.get('lastHttpStatus') === 'number' ? snapshot.get('lastHttpStatus') : null,
+      metaCode: typeof snapshot.get('lastMetaCode') === 'number' ? snapshot.get('lastMetaCode') : null,
+      metaSubcode: typeof snapshot.get('lastMetaSubcode') === 'number' ? snapshot.get('lastMetaSubcode') : null,
+      createdAt: snapshot.get('createdAt')?.toDate?.()?.toISOString?.() || null,
+      updatedAt: snapshot.get('updatedAt')?.toDate?.()?.toISOString?.() || null,
+    })),
+    connections: connectionsSnapshot.docs.map((snapshot) => ({
+      integrationId: snapshot.id, workspaceId: snapshot.ref.parent.parent?.id || '',
+      status: String(snapshot.get('status') || 'unknown'), healthStatus: String(snapshot.get('healthStatus') || 'unknown'),
+      credentialStatus: String(snapshot.get('credentialStatus') || 'unknown'), webhookSubscriptionStatus: String(snapshot.get('webhookSubscriptionStatus') || 'unknown'),
+      templateSyncStatus: String(snapshot.get('templateSyncStatus') || 'unknown'),
+      credentialsExpireAt: snapshot.get('credentialsExpiresAt')?.toDate?.()?.toISOString?.() || null,
+    })),
+  });
+});
+
+app.post('/api/admin/meta/embedded-signup/settings', async (req, res) => {
+  const admin = await requirePlatformAdmin(req, res);
+  if (!admin) return;
+  const mode = normalizeEmbeddedSignupMode(req.body?.mode);
+  if (mode === 'production') return res.status(409).json({ error: { code: 'PRODUCTION_ONBOARDING_BLOCKED', message: 'Production Embedded Signup remains disabled until business verification and Meta App Review approval are confirmed.' } });
+  if (mode === 'internal_testing' && (!embeddedSignupServerGatesOpen() || !await getRuntimeSecret('META_APP_SECRET') || !await getRuntimeSecret('KONNECTOR_MASTER_KEY'))) {
+    return res.status(409).json({ error: { code: 'INTERNAL_TEST_GATE_CLOSED', message: 'Internal test mode requires the server feature gates, Meta App ID and v4 config, Meta app secret, and credential encryption key.' } });
+  }
+  const reference = db.doc('platform_config/global');
+  await reference.set({ metaEmbeddedSignupMode: mode, metaEmbeddedSignupModeChangedAt: FieldValue.serverTimestamp(), metaEmbeddedSignupModeChangedBy: admin.uid }, { merge: true });
+  await db.collection('platform_audit_logs').add({ action: 'meta_embedded_signup.mode_changed', actorUid: admin.uid, mode, createdAt: FieldValue.serverTimestamp() });
+  return res.json({ mode });
+});
+
+app.get('/api/admin/meta/embedded-signup/access', async (req, res) => {
+  if (!await requirePlatformAdmin(req, res)) return;
+  const snapshot = await db.collection(EMBEDDED_SIGNUP_ACCESS_COLLECTION).orderBy('createdAt', 'desc').limit(100).get();
+  return res.json({ grants: snapshot.docs.map((item) => ({ id: item.id, uid: item.get('uid'), email: item.get('email'), workspaceId: item.get('workspaceId'), workspaceName: item.get('workspaceName'), createdAt: item.get('createdAt')?.toDate?.()?.toISOString?.() || null })) });
+});
+
+app.post('/api/admin/meta/embedded-signup/access', async (req, res) => {
+  const admin = await requirePlatformAdmin(req, res);
+  if (!admin) return;
+  const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId.trim() : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid) || !/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId)) return res.status(400).json({ error: { code: 'INVALID_ACCESS_TARGET', message: 'Enter a Firebase UID and test workspace ID.' } });
+  let target;
+  try { target = await getAuth().getUser(uid); }
+  catch { return res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'The Firebase user does not exist.' } }); }
+  if (!target.email || target.emailVerified !== true || target.disabled) return res.status(409).json({ error: { code: 'USER_NOT_ELIGIBLE', message: 'The user must have an enabled Firebase account and verified email.' } });
+  const workspaceRef = db.doc(`workspaces/${workspaceId}`);
+  const [workspace, member] = await Promise.all([workspaceRef.get(), workspaceRef.collection('members').doc(uid).get()]);
+  if (!workspace.exists || !isEmbeddedSignupTestWorkspace(workspace.data() || {})) return res.status(409).json({ error: { code: 'INTERNAL_TEST_WORKSPACE_REQUIRED', message: 'Internal Embedded Signup access can only be granted for an active test workspace.' } });
+  if (!member.exists || !['Owner', 'Administrator', 'Developer'].includes(String(member.get('role')))) return res.status(409).json({ error: { code: 'WORKSPACE_MEMBERSHIP_REQUIRED', message: 'The user must already have workspace integration-management access. This grant does not add membership or change roles.' } });
+  const id = embeddedSignupAccessId(uid, workspaceId);
+  const grantRef = db.doc(`${EMBEDDED_SIGNUP_ACCESS_COLLECTION}/${id}`);
+  const value = { uid, email: target.email, workspaceId, workspaceName: String(workspace.get('name') || '').slice(0, 120), createdAt: FieldValue.serverTimestamp(), createdByUid: admin.uid, active: true };
+  await grantRef.set(value, { merge: true });
+  await db.collection('platform_audit_logs').add({ action: 'meta_embedded_signup.access_granted', actorUid: admin.uid, targetUid: uid, workspaceId, createdAt: FieldValue.serverTimestamp() });
+  return res.status(201).json({ grant: { id, uid, email: target.email, workspaceId, workspaceName: value.workspaceName } });
+});
+
+app.delete('/api/admin/meta/embedded-signup/access/:grantId', async (req, res) => {
+  const admin = await requirePlatformAdmin(req, res);
+  if (!admin) return;
+  if (!/^[a-f0-9]{64}$/.test(req.params.grantId)) return res.status(400).json({ error: { code: 'INVALID_GRANT', message: 'Signup access grant is invalid.' } });
+  const ref = db.doc(`${EMBEDDED_SIGNUP_ACCESS_COLLECTION}/${req.params.grantId}`);
+  const grant = await ref.get();
+  if (!grant.exists) return res.status(404).json({ error: { code: 'GRANT_NOT_FOUND', message: 'Signup access grant was not found.' } });
+  await ref.delete();
+  await db.collection('platform_audit_logs').add({ action: 'meta_embedded_signup.access_revoked', actorUid: admin.uid, targetUid: grant.get('uid'), workspaceId: grant.get('workspaceId'), createdAt: FieldValue.serverTimestamp() });
+  return res.json({ revoked: true });
 });
 
 app.post('/api/admin/meta-test/workspace', async (req, res) => {
@@ -610,7 +756,7 @@ app.get('/api/admin/meta-test/diagnostics', async (req, res) => {
     internalIntegrationPathsMatchConfig: verifiedBinding.connected,
     credentialConfigured: resources ? privateData.usesPlatformTestCredential === true && Boolean(platformTestToken) : Boolean(platformTestToken),
     credentialSource: privateData.usesPlatformTestCredential === true || (!resources && platformTestToken) ? 'Firebase Secret Manager platform system-user token' : null,
-    appIdConfigured: /^\d{5,32}$/.test(process.env.META_APP_ID || ''),
+    appIdConfigured: /^\d{5,32}$/.test(META_APP_ID),
     graphApiVersion,
     permissionValidationStatus,
     liveGrantedPermissions,
@@ -710,7 +856,7 @@ app.post('/api/admin/meta-test/config', async (req, res) => {
     wabaId: input.wabaId,
     phoneNumberId: input.phoneNumberId,
     displayPhoneNumber: input.testPhoneNumber,
-    metaAppId: process.env.META_APP_ID || '',
+    metaAppId: META_APP_ID,
     graphApiVersion,
     hasStoredCredentials: true,
     healthStatus: 'unconfigured',
@@ -777,7 +923,7 @@ app.post('/api/admin/meta-test/connection', async (req, res) => {
     const permissionsStatus = 'verified';
 
     let wabaSubscriptionStatus = 'not_confirmed';
-    const appId = process.env.META_APP_ID || '';
+    const appId = META_APP_ID;
     try {
       const subscriptionUrl = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(String(config.wabaId))}/subscribed_apps`;
       const subscribedBefore = await metaGraphRequest<{ data?: unknown[] }>(subscriptionUrl, accessToken);
@@ -1889,6 +2035,15 @@ async function getIntegrationToken(workspaceId: string, integrationId: string, i
     return getRuntimeSecret('META_SYSTEM_USER_TOKEN');
   }
   if (typeof privateSnap.get('customerBusinessTokenEncrypted') !== 'string') return '';
+  const expiryValue = privateSnap.get('credentialsExpiresAt');
+  const expiryMillis = expiryValue && typeof expiryValue.toMillis === 'function' ? expiryValue.toMillis()
+    : expiryValue instanceof Date ? expiryValue.getTime()
+      : typeof expiryValue === 'number' ? expiryValue
+        : typeof expiryValue === 'string' ? Date.parse(expiryValue) : 0;
+  if (expiryMillis > 0 && expiryMillis <= Date.now()) {
+    await db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`).set({ status: 'action_required', credentialStatus: 'expired', healthStatus: 'degraded', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return '';
+  }
   const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
   return masterKey ? decryptCustomerToken(privateSnap.get('customerBusinessTokenEncrypted'), masterKey) : '';
 }
@@ -2487,6 +2642,45 @@ app.delete('/api/workspaces/:workspaceId/integrations/:integrationId/templates/:
   }
 });
 
+app.post('/api/workspaces/:workspaceId/integrations/:integrationId/disconnect', async (req, res) => {
+  const workspaceId = req.params.workspaceId;
+  const integrationId = req.params.integrationId;
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId, ['Owner', 'Administrator']);
+  if (!access) return;
+  const integrationRef = db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`);
+  const credentialRef = db.doc(privateCredentialDocumentPath(workspaceId, integrationId));
+  const [integrationSnapshot, credentialSnapshot] = await Promise.all([integrationRef.get(), credentialRef.get()]);
+  const integration = integrationSnapshot.data() || {};
+  const credential = credentialSnapshot.data() || {};
+  if (!integrationSnapshot.exists || integration.provider !== 'whatsapp') return res.status(404).json({ error: { code: 'INTEGRATION_NOT_FOUND', message: 'WhatsApp connection was not found in this workspace.' } });
+  if (integrationId === INTERNAL_META_TEST_INTEGRATION_ID || (credential.internalTestAccount === true && credential.usesPlatformTestCredential === true)) {
+    return res.status(409).json({ error: { code: 'PLATFORM_TEST_CONNECTION_PROTECTED', message: 'The platform-managed Meta review connection cannot be disconnected from workspace settings.' } });
+  }
+  if (integration.onboardingMethod !== 'embedded_signup') return res.status(409).json({ error: { code: 'CONNECTION_METHOD_UNSUPPORTED', message: 'This connection must be managed through its original administrator setup.' } });
+  if (access.workspace.status !== 'active') return res.status(403).json({ error: { code: 'WORKSPACE_INACTIVE', message: 'Connection changes are unavailable for an inactive workspace.' } });
+  const phoneNumberId = String(integration.phoneNumberId || '');
+  const wabaId = String(integration.wabaId || '');
+  const phoneRef = db.doc(`meta_phone_bindings/${crypto.createHash('sha256').update(phoneNumberId).digest('hex')}`);
+  const wabaRef = db.doc(`meta_waba_bindings/${crypto.createHash('sha256').update(wabaId).digest('hex')}`);
+  const siblingSnapshot = wabaId ? await db.collection(`workspaces/${workspaceId}/integrations`).where('wabaId', '==', wabaId).get() : null;
+  const activeSibling = Boolean(siblingSnapshot?.docs.some((item) => item.id !== integrationId && item.get('provider') === 'whatsapp' && item.get('status') === 'connected'));
+  await db.runTransaction(async (transaction) => {
+    const [currentIntegration, currentCredential, phoneBinding, wabaBinding] = await Promise.all([
+      transaction.get(integrationRef), transaction.get(credentialRef), transaction.get(phoneRef), transaction.get(wabaRef),
+    ]);
+    if (!currentIntegration.exists || currentIntegration.get('onboardingMethod') !== 'embedded_signup') throw new Error('INTEGRATION_CHANGED');
+    transaction.set(integrationRef, { status: 'disconnected', healthStatus: 'disconnected', credentialStatus: 'removed', hasStoredCredentials: false, disconnectedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    if (currentCredential.exists) transaction.delete(credentialRef);
+    if (phoneBinding.exists && phoneBinding.get('workspaceId') === workspaceId && phoneBinding.get('integrationId') === integrationId) transaction.set(phoneRef, { status: 'disconnected', disconnectedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    if (!activeSibling && wabaBinding.exists && wabaBinding.get('workspaceId') === workspaceId) transaction.set(wabaRef, { status: 'disconnected', disconnectedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  });
+  await db.collection(`workspaces/${workspaceId}/audit_logs`).add({
+    workspaceId, actorUid: access.uid, actorName: access.email || 'Workspace administrator', action: 'integration.disconnected',
+    resourceType: 'integration', resourceId: integrationId, summary: 'Disconnected the WhatsApp authorization from Konnector. Meta assets and historical messages were retained.', createdAt: FieldValue.serverTimestamp(),
+  });
+  return res.json({ disconnected: true, providerAssetsDeleted: false, message: 'Konnector removed its stored authorization. This does not delete or deregister Meta business assets.' });
+});
+
 app.post('/api/messages/send', async (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
   const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : '';
@@ -3065,41 +3259,424 @@ app.post('/v1/messages', async (req: Request, res: Response) => {
 
 // The JavaScript SDK flow has a separate, server-bound session contract. It remains opt-in
 // until Meta approval and the redirect contract have been confirmed by the app operator.
-app.post('/api/meta/embedded-signup/sessions', async (req, res) => {
-  if (process.env.META_JS_ES_ENABLED !== 'true' || process.env.FEATURE_EMBEDDED_SIGNUP !== 'true') {
-    return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_DISABLED', message: 'Embedded Signup is disabled pending Meta approval and configuration.' } });
+function embeddedSignupServerGatesOpen(): boolean {
+  return process.env.META_JS_ES_ENABLED === 'true' && process.env.META_INTERNAL_ES_ENABLED === 'true' && process.env.FEATURE_EMBEDDED_SIGNUP === 'true' && /^\d{5,32}$/.test(META_APP_ID) && /^\d{5,32}$/.test(process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '');
+}
+
+function embeddedSignupSessionCredentialRef(stateHash: string) {
+  return db.doc(`meta_js_signup_sessions/${stateHash}/private/credentials`);
+}
+
+function embeddedSignupActiveSessionRef(uid: string, workspaceId: string) {
+  const key = crypto.createHash('sha256').update(`${uid}:${workspaceId}`).digest('hex');
+  return db.doc(`meta_js_signup_active/${key}`);
+}
+
+function activeReservationExpiresAt(value: unknown): number {
+  if (value && typeof value === 'object' && typeof (value as { toMillis?: unknown }).toMillis === 'function') return (value as { toMillis: () => number }).toMillis();
+  if (value instanceof Date) return value.getTime();
+  return 0;
+}
+
+async function expireEmbeddedSignupSession(stateHash: string, uid: string, workspaceId: string): Promise<void> {
+  const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
+  await db.runTransaction(async (transaction) => {
+    const session = await transaction.get(sessionRef);
+    if (!session.exists || session.get('userUid') !== uid || session.get('workspaceId') !== workspaceId ||
+        activeReservationExpiresAt(session.get('expiresAt')) > Date.now() || ['connected', 'cancelled', 'authorization_expired'].includes(String(session.get('status')))) return;
+    const data = session.data() || {};
+    const wabaId = String(data.wabaId || '');
+    const phoneNumberId = String(data.selectedPhoneNumberId || '');
+    const integrationId = wabaId && phoneNumberId ? `meta_${crypto.createHash('sha256').update(`${wabaId}:${phoneNumberId}`).digest('hex').slice(0, 32)}` : '';
+    const pointerRef = embeddedSignupActiveSessionRef(uid, workspaceId);
+    const credentialRef = embeddedSignupSessionCredentialRef(stateHash);
+    const wabaRef = wabaId ? db.doc(`meta_waba_bindings/${crypto.createHash('sha256').update(wabaId).digest('hex')}`) : null;
+    const phoneRef = phoneNumberId ? db.doc(`meta_phone_bindings/${crypto.createHash('sha256').update(phoneNumberId).digest('hex')}`) : null;
+    const integrationRef = integrationId ? db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`) : null;
+    const [pointer, credential, waba, phone, integration] = await Promise.all([
+      transaction.get(pointerRef), transaction.get(credentialRef),
+      wabaRef ? transaction.get(wabaRef) : Promise.resolve(null),
+      phoneRef ? transaction.get(phoneRef) : Promise.resolve(null),
+      integrationRef ? transaction.get(integrationRef) : Promise.resolve(null),
+    ]);
+    transaction.delete(credentialRef);
+    if (pointer.exists && pointer.get('stateHash') === stateHash) transaction.delete(pointerRef);
+    if (wabaRef && waba?.exists && waba.get('status') === 'reserved' && waba.get('stateHash') === stateHash) transaction.delete(wabaRef);
+    if (phoneRef && phone?.exists && phone.get('status') === 'reserved' && phone.get('stateHash') === stateHash) transaction.delete(phoneRef);
+    if (integrationRef && integration?.exists && integration.get('onboardingMethod') === 'embedded_signup' && integration.get('status') !== 'connected' && integration.get('createdBy') === uid && integration.get('hasStoredCredentials') !== true) transaction.delete(integrationRef);
+    transaction.update(sessionRef, { status: 'authorization_expired', stage: 'expired', action: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
+  });
+}
+
+async function verifySignupBearer(req: Request, res: Response): Promise<DecodedIdToken | null> {
+  const bearer = req.header('authorization') || '';
+  if (!bearer.startsWith('Bearer ')) {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } });
+    return null;
   }
+  try {
+    const user = await getAuth().verifyIdToken(bearer.slice(7).trim(), true);
+    if (user.email_verified !== true) {
+      res.status(403).json({ error: { code: 'EMAIL_NOT_VERIFIED', message: 'A verified Konnector account is required.' } });
+      return null;
+    }
+    return user;
+  } catch {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } });
+    return null;
+  }
+}
+
+async function embeddedSignupGrantIsActive(uid: string, workspaceId: string): Promise<boolean> {
+  const snapshot = await db.doc(`${EMBEDDED_SIGNUP_ACCESS_COLLECTION}/${embeddedSignupAccessId(uid, workspaceId)}`).get();
+  return snapshot.exists && snapshot.get('active') === true && snapshot.get('uid') === uid && snapshot.get('workspaceId') === workspaceId;
+}
+
+async function embeddedSignupSessionIsAuthorized(session: FirebaseFirestore.DocumentData, uid: string): Promise<boolean> {
+  const workspaceId = String(session.workspaceId || '');
+  if (!workspaceId || session.userUid !== uid || !embeddedSignupServerGatesOpen()) return false;
+  const [workspace, member, grant, config] = await Promise.all([
+    db.doc(`workspaces/${workspaceId}`).get(),
+    db.doc(`workspaces/${workspaceId}/members/${uid}`).get(),
+    embeddedSignupGrantIsActive(uid, workspaceId),
+    db.doc('platform_config/global').get(),
+  ]);
+  return workspace.exists && isEmbeddedSignupTestWorkspace(workspace.data() || {}) &&
+    member.exists && ['Owner', 'Administrator', 'Developer'].includes(String(member.get('role'))) &&
+    grant && normalizeEmbeddedSignupMode(config.get('metaEmbeddedSignupMode')) === 'internal_testing';
+}
+
+async function getSignupPhoneStatus(graphVersion: string, phoneNumberId: string, token: string): Promise<Record<string, unknown>> {
+  const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(phoneNumberId)}?fields=id,status,code_verification_status,platform_type,display_phone_number,verified_name,quality_rating`;
+  return metaGraphRequest<Record<string, unknown>>(url, token);
+}
+
+function embeddedErrorCategory(error: unknown): { code: string; message: string } {
+  const metaCode = error && typeof error === 'object' ? Number((error as Record<string, unknown>).metaCode) : 0;
+  const status = error && typeof error === 'object' ? Number((error as Record<string, unknown>).status) : 0;
+  if (metaCode === 190 || status === 401) return { code: 'AUTHORIZATION_EXPIRED', message: 'Meta authorization expired or was revoked. Reconnect this workspace.' };
+  if (metaCode === 10 || metaCode === 200 || status === 403) return { code: 'PERMISSION_REQUIRED', message: 'Meta did not grant the permissions needed for WhatsApp setup.' };
+  if (metaCode === 100 || status === 404) return { code: 'ASSET_VALIDATION_FAILED', message: 'Meta could not validate the selected business assets.' };
+  return { code: 'META_SETUP_FAILED', message: 'Meta setup could not be verified. Review the sanitized Admin diagnostics and retry.' };
+}
+
+async function readMetaEmbeddedWebhookReadiness(appId: string, graphVersion: string): Promise<{
+  ready: boolean; status: string; callbackMatches: boolean; requiredFields: Record<string, boolean>;
+}> {
+  const appSecret = await getRuntimeSecret('META_APP_SECRET');
+  if (!appSecret || !/^\d{5,32}$/.test(appId)) return { ready: false, status: 'credentials_unavailable', callbackMatches: false, requiredFields: {} };
+  const subscriptions = await metaGraphRequest<{ data?: Array<Record<string, unknown>> }>(
+    `https://graph.facebook.com/${graphVersion}/${appId}/subscriptions`, `${appId}|${appSecret}`,
+  );
+  const wa = (subscriptions.data || []).find((item) => item.object === 'whatsapp_business_account');
+  const fieldItems = Array.isArray(wa?.fields) ? wa.fields as Array<Record<string, unknown>> : [];
+  const fieldNames = fieldItems.map((item) => String(item.name || '')).filter(Boolean);
+  const callbackUrl = typeof wa?.callback_url === 'string' ? wa.callback_url : '';
+  const callbackMatches = callbackUrl === 'https://bakayise-konnector.web.app/api/webhooks/meta';
+  const requiredFields = Object.fromEntries(['messages', 'message_template_status_update', 'account_update'].map((field) => [field, fieldNames.includes(field)]));
+  const ready = Boolean(wa) && callbackMatches && Object.values(requiredFields).every(Boolean);
+  return { ready, status: !wa ? 'whatsapp_subscription_missing' : ready ? 'ready' : 'whatsapp_configuration_incomplete', callbackMatches, requiredFields };
+}
+
+async function finishEmbeddedSignup(
+  stateHash: string,
+  session: FirebaseFirestore.DocumentData,
+  phoneNumberId: string,
+  accessToken: string,
+  user: DecodedIdToken,
+): Promise<{ status: string; integrationId?: string; action?: string; phoneNumberId?: string; message: string }> {
+  const workspaceId = String(session.workspaceId || '');
+  const wabaId = String(session.wabaId || '');
+  const appId = META_APP_ID;
+  const graphVersion = embeddedSignupGraphVersion(session.graphApiVersion || process.env.META_JS_ES_GRAPH_API_VERSION);
+  const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
+  const phoneNumbers = Array.isArray(session.phoneOptions) ? session.phoneOptions as Array<Record<string, unknown>> : [];
+  const phone = phoneNumbers.find((item) => item.id === phoneNumberId);
+  if (!phone || !/^\d{1,64}$/.test(phoneNumberId)) throw Object.assign(new Error('Selected number was not part of the server-validated WABA.'), { metaCode: 'PHONE_NUMBER_NOT_IN_WABA', stage: 'asset_validation' });
+  const [workspace, member, currentGrant, platformConfig] = await Promise.all([
+    db.doc(`workspaces/${workspaceId}`).get(),
+    db.doc(`workspaces/${workspaceId}/members/${user.uid}`).get(),
+    embeddedSignupGrantIsActive(user.uid, workspaceId),
+    db.doc('platform_config/global').get(),
+  ]);
+  if (!embeddedSignupServerGatesOpen() || normalizeEmbeddedSignupMode(platformConfig.get('metaEmbeddedSignupMode')) !== 'internal_testing' || !workspace.exists || !isEmbeddedSignupTestWorkspace(workspace.data() || {}) || !member.exists || !['Owner', 'Administrator', 'Developer'].includes(String(member.get('role'))) || !currentGrant) {
+    throw Object.assign(new Error('Internal signup access was revoked or workspace eligibility changed.'), { code: 'SESSION_ACCESS_REVOKED', stage: 'authorization' });
+  }
+
+  await sessionRef.update({ status: 'registering_number', stage: 'number_registration', selectedPhoneNumberId: phoneNumberId, updatedAt: FieldValue.serverTimestamp() });
+  const phoneState = await getSignupPhoneStatus(graphVersion, phoneNumberId, accessToken);
+  if (phoneState.id !== phoneNumberId) throw Object.assign(new Error('Meta did not return the selected phone number.'), { metaCode: 'PHONE_ID_MISMATCH', stage: 'asset_validation' });
+  const phoneAction = metaPhoneRegistrationAction(phoneState, Boolean(session.registrationRequestedAt));
+  if (phoneAction !== 'ready') {
+    if (phoneAction === 'register_number' || phoneAction === 'registration_pending') {
+      const pending = phoneAction === 'registration_pending';
+      const action = phoneAction;
+      await sessionRef.update({ status: pending ? 'registering_number' : 'action_required', stage: 'number_registration', action, errorCategory: pending ? 'REGISTRATION_PENDING' : 'NUMBER_REGISTRATION_REQUIRED', updatedAt: FieldValue.serverTimestamp() });
+      return { status: pending ? 'registering_number' : 'action_required', action, message: pending
+        ? 'Meta accepted the registration request but has not confirmed completion yet. Check the number status again shortly.'
+        : 'Meta requires this verified number to be registered. Only continue if it is not currently used by a production WhatsApp setup.', phoneNumberId };
+    }
+    await sessionRef.update({ status: 'action_required', stage: 'number_registration', action: 'number_verification_required', errorCategory: 'NUMBER_NOT_READY', updatedAt: FieldValue.serverTimestamp() });
+    return { status: 'action_required', action: 'number_verification_required', message: 'Meta has not confirmed this phone number is verified and ready. Complete verification in Meta, then retry setup. Konnector will not migrate or deregister an existing number.', phoneNumberId };
+  }
+  const verifiedPhone = phoneState;
+  const appWebhook = await readMetaEmbeddedWebhookReadiness(appId, graphVersion);
+  if (!appWebhook.ready) throw Object.assign(new Error('The Konnector Meta app webhook callback or required WhatsApp fields are not configured.'), { code: 'APP_WEBHOOK_CONFIGURATION_INCOMPLETE', stage: 'app_webhook_configuration' });
+
+  const integrationId = `meta_${crypto.createHash('sha256').update(`${wabaId}:${phoneNumberId}`).digest('hex').slice(0, 32)}`;
+  const integrationRef = db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`);
+  const workspacePrivateRef = db.doc(privateCredentialDocumentPath(workspaceId, integrationId));
+  const phoneBindingRef = db.doc(`meta_phone_bindings/${crypto.createHash('sha256').update(phoneNumberId).digest('hex')}`);
+  const wabaBindingRef = db.doc(`meta_waba_bindings/${crypto.createHash('sha256').update(wabaId).digest('hex')}`);
+  const existingPhoneIntegrations = await db.collectionGroup('integrations').where('phoneNumberId', '==', phoneNumberId).get();
+  const samePathPhoneIntegration = existingPhoneIntegrations.docs.find((item) => item.ref.path === integrationRef.path && item.get('status') !== 'disconnected');
+  if (samePathPhoneIntegration && samePathPhoneIntegration.get('onboardingMethod') !== 'embedded_signup') {
+    throw Object.assign(new Error('This phone number is already configured through the separate manual connection method.'), { code: 'PHONE_ALREADY_CONNECTED_MANUALLY', stage: 'asset_validation' });
+  }
+  if (existingPhoneIntegrations.docs.some((item) => item.ref.path !== integrationRef.path && item.get('status') !== 'disconnected')) {
+    throw Object.assign(new Error('Phone number is already actively connected to another workspace.'), { code: 'PHONE_ALREADY_BOUND', stage: 'asset_validation' });
+  }
+  const existingWabaIntegrations = await db.collectionGroup('integrations').where('wabaId', '==', wabaId).get();
+  if (existingWabaIntegrations.docs.some((item) => item.ref.parent.parent?.id !== workspaceId && item.get('status') !== 'disconnected')) {
+    throw Object.assign(new Error('WhatsApp Business Account is already routed to another workspace.'), { code: 'WABA_ALREADY_BOUND', stage: 'asset_validation' });
+  }
+  await db.runTransaction(async (transaction) => {
+    const [phoneBinding, wabaBinding, currentIntegration] = await Promise.all([transaction.get(phoneBindingRef), transaction.get(wabaBindingRef), transaction.get(integrationRef)]);
+    const currentPhone = phoneBinding.data() || {};
+    const currentWaba = wabaBinding.data() || {};
+    const phoneExpiry = activeReservationExpiresAt(currentPhone.expiresAt);
+    const wabaExpiry = activeReservationExpiresAt(currentWaba.expiresAt);
+    const phoneConflict = phoneBinding.exists && metaPhoneBindingConflicts({ ...currentPhone, expiresAt: phoneExpiry }, { workspaceId, integrationId, stateHash });
+    const wabaConflict = wabaBinding.exists && metaWabaBindingConflicts({ ...currentWaba, expiresAt: wabaExpiry }, workspaceId);
+    const unexpiredWabaReservation = currentWaba.status === 'reserved' && wabaExpiry > Date.now();
+    if (phoneConflict || wabaConflict) {
+      throw Object.assign(new Error('Meta account is already bound to another workspace.'), { code: 'META_ASSET_ALREADY_BOUND', stage: 'asset_validation' });
+    }
+    const now = FieldValue.serverTimestamp();
+    const phoneAlreadyActive = phoneBinding.exists && isActiveMetaPhoneBindingFor(currentPhone, workspaceId, integrationId);
+    const wabaAlreadyActiveInWorkspace = wabaBinding.exists && currentWaba.status === 'active' && currentWaba.workspaceId === workspaceId;
+    const preserveExistingConnection = currentIntegration.exists && shouldPreserveExistingEmbeddedIntegration(currentIntegration.data() || {});
+    if (!phoneAlreadyActive) transaction.set(phoneBindingRef, { phoneNumberId, workspaceId, integrationId, stateHash, status: 'reserved', expiresAt: session.expiresAt, updatedAt: now }, { merge: true });
+    if (!wabaAlreadyActiveInWorkspace && (!unexpiredWabaReservation || currentWaba.workspaceId !== workspaceId || currentWaba.stateHash === stateHash)) {
+      transaction.set(wabaBindingRef, { wabaId, workspaceId, stateHash, status: 'reserved', expiresAt: session.expiresAt, updatedAt: now }, { merge: true });
+    }
+    if (!preserveExistingConnection) transaction.set(integrationRef, {
+      id: integrationId, workspaceId, provider: 'whatsapp', label: String(phone.verified_name || phone.display_phone_number || `WhatsApp ${phoneNumberId}`).slice(0, 120),
+      onboardingMethod: 'embedded_signup', mode: 'test', status: 'configuring_webhooks', wabaId, phoneNumberId,
+      displayPhoneNumber: String(phone.display_phone_number || ''), metaAppId: appId, graphApiVersion: graphVersion,
+      hasStoredCredentials: false, healthStatus: 'pending', internalTestAccount: true, assetValidationStatus: 'verified',
+      createdBy: user.uid, updatedAt: now,
+    }, { merge: true });
+  });
+
+  await sessionRef.update({ status: 'configuring_webhooks', stage: 'waba_subscription', updatedAt: FieldValue.serverTimestamp() });
+  const subscriptionUrl = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}/subscribed_apps`;
+  const isAppSubscribed = (result: { data?: unknown[] }) => (result.data || []).some((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const item = entry as Record<string, unknown>;
+    const appData = item.whatsapp_business_api_data && typeof item.whatsapp_business_api_data === 'object' ? item.whatsapp_business_api_data as Record<string, unknown> : {};
+    return item.id === appId || appData.id === appId;
+  });
+  const before = await metaGraphRequest<{ data?: unknown[] }>(subscriptionUrl, accessToken);
+  if (!isAppSubscribed(before)) await metaGraphRequest(subscriptionUrl, accessToken, { method: 'POST' });
+  const after = await metaGraphRequest<{ data?: unknown[] }>(subscriptionUrl, accessToken);
+  if (!isAppSubscribed(after)) throw Object.assign(new Error('Meta did not confirm the Konnector app subscription.'), { code: 'WABA_SUBSCRIPTION_UNCONFIRMED', stage: 'waba_subscription' });
+
+  await sessionRef.update({ stage: 'template_sync', updatedAt: FieldValue.serverTimestamp() });
+  let next: string | null = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}/message_templates?fields=id,name,status,category,language,components,rejected_reason,quality_score&limit=100`;
+  const providerTemplates: MetaTemplate[] = [];
+  for (let page = 0; next && page < 10; page += 1) {
+    const pageResult: { data?: MetaTemplate[]; paging?: { next?: string } } = await metaGraphRequest(next, accessToken);
+    providerTemplates.push(...(Array.isArray(pageResult.data) ? pageResult.data : []));
+    const nextPage = pageResult.paging?.next;
+    next = typeof nextPage === 'string' && nextPage.startsWith('https://graph.facebook.com/') ? nextPage : null;
+    if (page === 9 && next) throw Object.assign(new Error('Meta returned too many template pages to synchronize safely.'), { code: 'TEMPLATE_PAGINATION_LIMIT', stage: 'template_sync' });
+  }
+  const templatesRef = db.collection(`workspaces/${workspaceId}/templates`);
+  const existingTemplates = await templatesRef.get();
+  const records = templateRecordsFromSnapshot(existingTemplates);
+  const byId = new Map(existingTemplates.docs.map((item) => [item.id, item]));
+  const allowUnscopedDraft = await workspaceHasOnlyWaba(workspaceId, wabaId);
+  for (const item of providerTemplates) await reconcileProviderTemplate(workspaceId, wabaId, user.uid, item, records, byId, allowUnscopedDraft);
+
+  const masterCredential = await embeddedSignupSessionCredentialRef(stateHash).get();
+  const encryptedToken = typeof masterCredential.get('customerBusinessTokenEncrypted') === 'string' ? masterCredential.get('customerBusinessTokenEncrypted') as string : '';
+  if (!encryptedToken) throw Object.assign(new Error('The encrypted session credential is missing.'), { code: 'SESSION_CREDENTIAL_MISSING', stage: 'credential_persistence' });
+  const testResources = await loadInternalMetaTestResources();
+  const allowedRecipients = Array.isArray(testResources?.config.authorizedRecipients) ? testResources.config.authorizedRecipients.filter((value: unknown): value is string => typeof value === 'string') : [];
+  const timestamp = FieldValue.serverTimestamp();
+  const privateRef = db.doc(privateCredentialDocumentPath(workspaceId, integrationId));
+  await db.runTransaction(async (transaction) => {
+    const [existingIntegration, currentPhoneBinding, currentWabaBinding] = await Promise.all([
+      transaction.get(integrationRef), transaction.get(phoneBindingRef), transaction.get(wabaBindingRef),
+    ]);
+    const phoneBindingData = currentPhoneBinding.data() || {};
+    const wabaBindingData = currentWabaBinding.data() || {};
+    const phoneReservationStillOwned = (phoneBindingData.status === 'reserved' && phoneBindingData.stateHash === stateHash && phoneBindingData.workspaceId === workspaceId) ||
+      isActiveMetaPhoneBindingFor(phoneBindingData, workspaceId, integrationId);
+    const wabaAvailable = !currentWabaBinding.exists || wabaBindingData.workspaceId === workspaceId || wabaBindingData.status === 'disconnected' ||
+      (wabaBindingData.status === 'reserved' && activeReservationExpiresAt(wabaBindingData.expiresAt) <= Date.now());
+    if (!phoneReservationStillOwned || !wabaAvailable) throw Object.assign(new Error('Meta asset reservation changed while setup was running.'), { code: 'META_ASSET_RESERVATION_LOST', stage: 'asset_validation' });
+    transaction.set(privateRef, {
+      provider: 'whatsapp', internalTestAccount: true, usesPlatformTestCredential: false, allowedTestRecipients: allowedRecipients,
+      wabaId, ownerBusinessId: String(session.businessId || ''), phoneNumberId,
+      customerBusinessTokenEncrypted: encryptedToken, tokenEncryptionVersion: 'v1',
+      credentialsExpiresAt: session.tokenExpiresAt || null,
+      phoneNumberMetadata: verifiedPhone, createdAt: existingIntegration.exists ? existingIntegration.get('createdAt') || timestamp : timestamp, updatedAt: timestamp,
+    }, { merge: true });
+    transaction.set(integrationRef, {
+      id: integrationId, workspaceId, provider: 'whatsapp', label: String(verifiedPhone.verified_name || verifiedPhone.display_phone_number || `WhatsApp ${phoneNumberId}`).slice(0, 120),
+      onboardingMethod: 'embedded_signup', mode: 'test', status: 'connected', wabaId, phoneNumberId,
+      displayPhoneNumber: String(verifiedPhone.display_phone_number || ''), metaAppId: appId, graphApiVersion: graphVersion,
+      hasStoredCredentials: true, healthStatus: 'healthy', internalTestAccount: true,
+      assetValidationStatus: 'verified', credentialStatus: 'valid', credentialsExpiresAt: session.tokenExpiresAt || null,
+      webhookSubscriptionStatus: 'verified', templateSyncStatus: 'succeeded', templateCount: providerTemplates.length,
+      createdBy: user.uid, createdAt: existingIntegration.exists ? existingIntegration.get('createdAt') || timestamp : timestamp, updatedAt: timestamp,
+    }, { merge: true });
+    transaction.set(phoneBindingRef, { phoneNumberId, workspaceId, integrationId, status: 'active', updatedAt: timestamp }, { merge: true });
+    transaction.set(wabaBindingRef, { wabaId, workspaceId, status: 'active', updatedAt: timestamp }, { merge: true });
+    transaction.update(sessionRef, { status: 'connected', stage: 'complete', completedAt: timestamp, integrationId, updatedAt: timestamp, errorCategory: FieldValue.delete(), action: FieldValue.delete() });
+    transaction.delete(embeddedSignupSessionCredentialRef(stateHash));
+    transaction.delete(embeddedSignupActiveSessionRef(String(session.userUid), workspaceId));
+  });
+  await db.collection(`workspaces/${workspaceId}/audit_logs`).add({
+    workspaceId, actorUid: user.uid, actorName: String(user.name || user.email || 'Workspace administrator').slice(0, 120),
+    action: 'integration.embedded_signup.connected', resourceType: 'integration', resourceId: integrationId,
+    summary: `Connected WhatsApp Cloud API to ${String(workspace.get('name') || workspaceId).slice(0, 100)} using internal Meta test mode.`, createdAt: FieldValue.serverTimestamp(),
+  });
+  return { status: 'connected', integrationId, message: 'WhatsApp was connected and validated for this internal test workspace.' };
+}
+
+async function finishEmbeddedSignupResponse(res: Response, stateHash: string, session: FirebaseFirestore.DocumentData, user: DecodedIdToken, phoneNumberId: string) {
+  const credentialRef = embeddedSignupSessionCredentialRef(stateHash);
+  const credentialSnapshot = await credentialRef.get();
+  const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  const encrypted = credentialSnapshot.get('customerBusinessTokenEncrypted');
+  if (!masterKey || typeof encrypted !== 'string') return res.status(503).json({ error: { code: 'CREDENTIAL_UNAVAILABLE', message: 'The temporary encrypted Meta credential is unavailable. Start a new signup session.' } });
+  const accessToken = decryptCustomerToken(encrypted, masterKey);
+  const requestId = crypto.randomUUID();
+  try {
+    const result = await finishEmbeddedSignup(stateHash, session, phoneNumberId, accessToken, user);
+    return res.status(result.status === 'connected' ? 200 : 202).json({ data: result });
+  } catch (error) {
+    const safe = sanitizeMetaError(error, [accessToken]);
+    const category = embeddedErrorCategory(error);
+    const stage = error && typeof error === 'object' && typeof (error as Record<string, unknown>).stage === 'string' ? String((error as Record<string, unknown>).stage) : 'setup';
+    await db.doc(`meta_js_signup_sessions/${stateHash}`).set({ status: 'action_required', stage, action: 'retry_setup', errorCategory: safe.category || category.code, lastHttpStatus: safe.httpStatus ?? null, lastMetaCode: safe.metaCode ?? null, lastMetaSubcode: safe.metaSubcode ?? null, lastRequestId: requestId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    logger.warn('Meta Embedded Signup setup step did not complete.', { correlationId: requestId, workspaceId: session.workspaceId, userUid: user.uid, stage, category: safe.category || category.code, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    return res.status(502).json({ error: { code: category.code, message: category.message, correlationId: requestId } });
+  }
+}
+
+app.get('/api/meta/embedded-signup/availability', async (req, res) => {
+  const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : '';
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  const modeSnapshot = await db.doc('platform_config/global').get();
+  const mode = normalizeEmbeddedSignupMode(modeSnapshot.get('metaEmbeddedSignupMode'));
+  const eligibleWorkspace = isEmbeddedSignupTestWorkspace(access.workspace);
+  const allowlisted = eligibleWorkspace && await embeddedSignupGrantIsActive(access.uid, workspaceId);
+  const appId = META_APP_ID;
+  const configId = process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '';
+  const ready = embeddedSignupServerGatesOpen() && mode === 'internal_testing' && eligibleWorkspace && allowlisted && /^\d{5,32}$/.test(appId) && /^\d{5,32}$/.test(configId) && Boolean(await getRuntimeSecret('META_APP_SECRET')) && Boolean(await getRuntimeSecret('KONNECTOR_MASTER_KEY'));
+  return res.json({ available: ready, mode: ready ? 'internal_testing' : 'disabled', appId: ready ? appId : null, configId: ready ? configId : null, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION), reason: ready ? null : mode === 'production' ? 'Production onboarding is gated pending Meta approval.' : 'An administrator must enable internal test mode and grant this user access to an eligible test workspace and a configured v4 Facebook Login for Business ID.' });
+});
+
+app.get('/api/meta/embedded-signup/sessions/current', async (req, res) => {
+  const user = await verifySignupBearer(req, res);
+  if (!user) return;
+  const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : '';
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  if (!isEmbeddedSignupTestWorkspace(access.workspace) || !await embeddedSignupGrantIsActive(user.uid, workspaceId)) return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_NOT_AUTHORIZED', message: 'Internal signup is not enabled for this user and workspace.' } });
+  const pointerRef = embeddedSignupActiveSessionRef(user.uid, workspaceId);
+  const pointer = await pointerRef.get();
+  const stateHash = typeof pointer.get('stateHash') === 'string' ? pointer.get('stateHash') as string : '';
+  if (!/^[a-f0-9]{64}$/.test(stateHash)) return res.json({ data: null });
+  const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
+  const snapshot = await sessionRef.get();
+  if (!snapshot.exists || snapshot.get('userUid') !== user.uid || snapshot.get('workspaceId') !== workspaceId) {
+    await pointerRef.delete();
+    return res.json({ data: null });
+  }
+  const data = snapshot.data() || {};
+  if (activeReservationExpiresAt(data.expiresAt) <= Date.now()) {
+    await expireEmbeddedSignupSession(stateHash, user.uid, workspaceId);
+    return res.json({ data: null });
+  }
+  if (!['awaiting_authorization', 'processing', 'awaiting_phone_selection', 'action_required', 'registering_number', 'configuring_webhooks'].includes(String(data.status))) {
+    await pointerRef.delete();
+    return res.json({ data: null });
+  }
+  const credential = await embeddedSignupSessionCredentialRef(snapshot.id).get();
+  const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  const encryptedState = credential.get('signupStateEncrypted');
+  if (!masterKey || typeof encryptedState !== 'string') return res.status(409).json({ error: { code: 'SIGNUP_SESSION_STATE_UNAVAILABLE', message: 'This signup session cannot be resumed. Start a new one.' } });
+  return res.json({ data: {
+    state: decryptCustomerToken(encryptedState, masterKey), status: String(data.status), stage: String(data.stage || ''), action: typeof data.action === 'string' ? data.action : null,
+    phones: Array.isArray(data.phoneOptions) ? data.phoneOptions.map((phone: Record<string, unknown>) => ({ id: phone.id, displayPhoneNumber: phone.displayPhoneNumber, verifiedName: phone.verifiedName, qualityRating: phone.qualityRating })) : [],
+    selectedPhoneNumberId: typeof data.selectedPhoneNumberId === 'string' ? data.selectedPhoneNumberId : '',
+    appId: META_APP_ID, configId: process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '',
+    graphApiVersion: graphVersionOrDefault(data.graphApiVersion || process.env.META_JS_ES_GRAPH_API_VERSION, 'v27.0'),
+  } });
+});
+
+app.post('/api/meta/embedded-signup/sessions', async (req, res) => {
   const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : '';
   const access = await requireWorkspaceDeveloper(req, res, workspaceId);
   if (!access) return;
-  const appId = process.env.META_APP_ID || '';
-  const configId = process.env.META_EMBEDDED_SIGNUP_CONFIG_ID || '';
-  if (!/^\d{5,32}$/.test(appId) || !/^\d{5,32}$/.test(configId)) return res.status(503).json({ error: { code: 'META_CONFIGURATION_UNAVAILABLE', message: 'Meta app and Embedded Signup configuration are required.' } });
+  const modeSnapshot = await db.doc('platform_config/global').get();
+  if (!embeddedSignupServerGatesOpen() || normalizeEmbeddedSignupMode(modeSnapshot.get('metaEmbeddedSignupMode')) !== 'internal_testing' || !isEmbeddedSignupTestWorkspace(access.workspace) || !await embeddedSignupGrantIsActive(access.uid, workspaceId)) {
+    return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_NOT_AUTHORIZED', message: 'Internal Embedded Signup is disabled or this user and workspace have not been explicitly authorized.' } });
+  }
+  const appId = META_APP_ID;
+  const configId = process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '';
+  const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  if (!/^\d{5,32}$/.test(appId) || !/^\d{5,32}$/.test(configId) || !await getRuntimeSecret('META_APP_SECRET') || !masterKey) {
+    return res.status(503).json({ error: { code: 'META_CONFIGURATION_UNAVAILABLE', message: 'Meta Embedded Signup server configuration is incomplete.' } });
+  }
+  const activeRef = embeddedSignupActiveSessionRef(access.uid, workspaceId);
+  const activePointer = await activeRef.get();
+  const pointedHash = typeof activePointer.get('stateHash') === 'string' ? activePointer.get('stateHash') as string : '';
+  if (/^[a-f0-9]{64}$/.test(pointedHash)) {
+    const pointedSession = await db.doc(`meta_js_signup_sessions/${pointedHash}`).get();
+    const pointedData = pointedSession.data() || {};
+    const expiresAt = pointedData.expiresAt?.toMillis?.() || 0;
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && pointedData.status === 'processing') {
+      return res.status(409).json({ error: { code: 'SIGNUP_SESSION_IN_PROGRESS', message: 'This signup is already being processed. Return to Workspace Settings shortly and resume it there.' } });
+    }
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && ['awaiting_authorization', 'awaiting_phone_selection', 'action_required', 'registering_number', 'configuring_webhooks'].includes(String(pointedData.status))) {
+      const stored = await embeddedSignupSessionCredentialRef(pointedHash).get();
+      if (typeof stored.get('signupStateEncrypted') === 'string') return res.json({ data: { state: decryptCustomerToken(stored.get('signupStateEncrypted'), masterKey), appId, configId, graphApiVersion: graphVersionOrDefault(pointedData.graphApiVersion, 'v27.0'), expiresInSeconds: Math.max(1, Math.floor((expiresAt - Date.now()) / 1000)) } });
+    }
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt <= Date.now()) {
+      await expireEmbeddedSignupSession(pointedHash, access.uid, workspaceId);
+    } else await activeRef.delete();
+  }
   const { state, stateHash } = createSignupState();
   const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
   await sessionRef.create({
-    stateHash, workspaceId, userUid: access.uid, status: 'pending',
-    createdAt: FieldValue.serverTimestamp(), expiresAt: new Date(Date.now() + 10 * 60_000),
+    stateHash, workspaceId, userUid: access.uid, status: 'awaiting_authorization', stage: 'authorization',
+    environment: 'internal_testing', metaAppId: appId, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION),
+    createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(), expiresAt: new Date(Date.now() + 10 * 60_000),
   });
-  return res.status(201).json({ data: { state, appId, configId, expiresInSeconds: 600 } });
+  await embeddedSignupSessionCredentialRef(stateHash).set({ signupStateEncrypted: encryptCustomerToken(state, masterKey), createdAt: FieldValue.serverTimestamp() });
+  await activeRef.set({ uid: access.uid, workspaceId, stateHash, updatedAt: FieldValue.serverTimestamp() });
+  return res.status(201).json({ data: { state, appId, configId, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION), expiresInSeconds: 600 } });
 });
 
 app.post('/api/meta/embedded-signup/complete', async (req, res) => {
-  if (process.env.META_JS_ES_ENABLED !== 'true' || process.env.FEATURE_EMBEDDED_SIGNUP !== 'true') {
-    return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_DISABLED', message: 'Embedded Signup is disabled pending Meta approval and configuration.' } });
-  }
-  const bearer = req.header('authorization') || '';
-  if (!bearer.startsWith('Bearer ')) return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } });
-  let user;
-  try { user = await getAuth().verifyIdToken(bearer.slice(7).trim(), true); }
-  catch { return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Firebase authentication is required.' } }); }
-  if (user.email_verified !== true) return res.status(403).json({ error: { code: 'EMAIL_NOT_VERIFIED', message: 'A verified account is required.' } });
+  const user = await verifySignupBearer(req, res);
+  if (!user) return;
   let stateHash: string;
   let identifiers: ReturnType<typeof validateSignupIdentifiers>;
   try {
     stateHash = hashSignupState(req.body?.state);
-    identifiers = validateSignupIdentifiers(req.body?.account);
-  } catch { return res.status(400).json({ error: { code: 'INVALID_SIGNUP_RESPONSE', message: 'Signup state or account information is invalid.' } }); }
+    const message = parseEmbeddedSignupMessage(String(req.body?.eventOrigin || ''), req.body?.eventMessage);
+    if (!message || message.kind !== 'finished') throw new Error('Meta SDK completion event was not valid.');
+    identifiers = validateSignupIdentifiers(message.account);
+  } catch { return res.status(400).json({ error: { code: 'INVALID_SIGNUP_RESPONSE', message: 'Meta signup completion event or state is invalid.' } }); }
+  if (typeof req.body?.code !== 'string' || req.body.code.length < 8 || req.body.code.length > 4096) return res.status(400).json({ error: { code: 'AUTHORIZATION_CODE_REQUIRED', message: 'Meta did not return an authorization code.' } });
   const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
   const requestId = crypto.randomUUID();
   let session: FirebaseFirestore.DocumentData | undefined;
@@ -3109,10 +3686,17 @@ app.post('/api/meta/embedded-signup/complete', async (req, res) => {
       if (!snapshot.exists || !signupStateIsUsable(snapshot.data() || {})) throw new Error('SESSION_INVALID');
       const data = snapshot.data()!;
       if (data.userUid !== user.uid) throw new Error('SESSION_USER_MISMATCH');
-      const member = await transaction.get(db.doc(`workspaces/${data.workspaceId}/members/${user.uid}`));
-      if (!member.exists || !['Owner', 'Administrator', 'Developer'].includes(String(member.get('role')))) throw new Error('MEMBERSHIP_REQUIRED');
+      const [member, grant, workspace, config] = await Promise.all([
+        transaction.get(db.doc(`workspaces/${data.workspaceId}/members/${user.uid}`)),
+        transaction.get(db.doc(`${EMBEDDED_SIGNUP_ACCESS_COLLECTION}/${embeddedSignupAccessId(user.uid, String(data.workspaceId))}`)),
+        transaction.get(db.doc(`workspaces/${data.workspaceId}`)),
+        transaction.get(db.doc('platform_config/global')),
+      ]);
+      if (!member.exists || !['Owner', 'Administrator', 'Developer'].includes(String(member.get('role'))) || !grant.exists || grant.get('active') !== true ||
+          !workspace.exists || !isEmbeddedSignupTestWorkspace(workspace.data() || {}) ||
+          !embeddedSignupServerGatesOpen() || normalizeEmbeddedSignupMode(config.get('metaEmbeddedSignupMode')) !== 'internal_testing') throw new Error('MEMBERSHIP_REQUIRED');
       session = data;
-      transaction.update(sessionRef, { status: 'processing', requestId, processingAt: FieldValue.serverTimestamp() });
+      transaction.update(sessionRef, { status: 'processing', stage: 'authorization_exchange', requestId, updatedAt: FieldValue.serverTimestamp() });
     });
   } catch (error) {
     const code = (error as Error).message;
@@ -3121,47 +3705,154 @@ app.post('/api/meta/embedded-signup/complete', async (req, res) => {
   try {
     const appSecret = await getRuntimeSecret('META_APP_SECRET');
     const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
-    const appId = process.env.META_APP_ID || '';
-    const graphVersion = process.env.META_GRAPH_API_VERSION || 'v22.0';
-    const redirectUri = process.env.META_JS_ES_REDIRECT_URI || 'https://bakayise-konnector.web.app/api/oauth/meta/callback';
-    if (!appSecret || !masterKey) throw new Error('META_CREDENTIALS_UNAVAILABLE');
-    const code = typeof req.body?.code === 'string' ? req.body.code : '';
-    const accessToken = await exchangeEmbeddedSignupCode(appId, appSecret, code, redirectUri, graphVersion);
-    const workspaceId = String(session!.workspaceId);
-    const waba = await metaGraphRequest<{ id?: string }>(`https://graph.facebook.com/${graphVersion}/${identifiers.wabaId}?fields=id`, accessToken);
-    if (waba.id !== identifiers.wabaId) throw new Error('WABA_OWNERSHIP_MISMATCH');
-    const phoneNumbers = await discoverCustomerPhoneNumbers(graphVersion, identifiers.wabaId, accessToken);
-    const phone = phoneNumbers.find((item) => item.id === identifiers.phoneNumberId);
-    if (!phone) throw new Error('PHONE_NUMBER_NOT_IN_WABA');
-    await metaGraphRequest(`https://graph.facebook.com/${graphVersion}/${identifiers.wabaId}/subscribed_apps`, accessToken, { method: 'POST' });
-    const integrationId = `meta_${crypto.createHash('sha256').update(`${identifiers.wabaId}:${identifiers.phoneNumberId}`).digest('hex').slice(0, 32)}`;
-    const integrationRef = db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`);
-    const privateRef = db.doc(privateCredentialDocumentPath(workspaceId, integrationId));
-    await db.runTransaction(async (transaction) => {
-      const [existing, credential] = await Promise.all([transaction.get(integrationRef), transaction.get(privateRef)]);
-      if (existing.exists || credential.exists) throw new Error('DUPLICATE_CONNECTION');
-      const timestamp = FieldValue.serverTimestamp();
-      transaction.create(integrationRef, {
-        id: integrationId, workspaceId, provider: 'whatsapp',
-        label: phone.verified_name || phone.display_phone_number || `WhatsApp ${phone.id}`,
-        onboardingMethod: 'embedded_signup', mode: 'production', status: 'connected',
-        wabaId: identifiers.wabaId, phoneNumberId: identifiers.phoneNumberId,
-        displayPhoneNumber: phone.display_phone_number || '', metaAppId: appId,
-        graphApiVersion: graphVersion, hasStoredCredentials: true, healthStatus: 'healthy',
-        createdBy: user.uid, createdAt: timestamp, updatedAt: timestamp,
-      });
-      transaction.create(privateRef, {
-        provider: 'whatsapp', wabaId: identifiers.wabaId, ownerBusinessId: identifiers.businessId || '',
-        phoneNumberId: identifiers.phoneNumberId, customerBusinessTokenEncrypted: encryptCustomerToken(accessToken, masterKey),
-        tokenEncryptionVersion: 'v1', phoneNumberMetadata: phone, createdAt: timestamp,
-      });
-      transaction.update(sessionRef, { status: 'completed', completedAt: timestamp, integrationId });
-    });
-    return res.status(201).json({ data: { connected: true, integrationId, wabaId: identifiers.wabaId, phoneNumberId: identifiers.phoneNumberId } });
-  } catch {
-    await sessionRef.set({ status: 'failed', failedAt: FieldValue.serverTimestamp(), requestId }, { merge: true });
-    return res.status(502).json({ error: { code: 'EMBEDDED_SIGNUP_FAILED', message: 'Meta signup could not be completed. Authorization details were not logged or returned.' } });
+    const appId = META_APP_ID;
+    const graphVersion = graphVersionOrDefault(session!.graphApiVersion, 'v27.0');
+    if (!appSecret || !masterKey || appId !== session!.metaAppId) throw new Error('META_CREDENTIALS_UNAVAILABLE');
+    const exchange = await exchangeEmbeddedSignupCode(appId, appSecret, String(req.body.code), graphVersion);
+    const debugUrl = new URL(`https://graph.facebook.com/${graphVersion}/debug_token`);
+    debugUrl.searchParams.set('input_token', exchange.accessToken);
+    const debug = await metaGraphRequest<{ data?: Record<string, unknown> }>(debugUrl.toString(), `${appId}|${appSecret}`);
+    const tokenInfo = debug.data || {};
+    let tokenValidation: ReturnType<typeof validateEmbeddedSignupTokenInfo>;
+    try { tokenValidation = validateEmbeddedSignupTokenInfo(tokenInfo, appId); }
+    catch { throw Object.assign(new Error('Meta token did not match the Konnector app, required WhatsApp permissions, or valid expiry.'), { metaCode: 'TOKEN_APP_PERMISSION_OR_EXPIRY_INVALID', stage: 'token_validation' }); }
+    const waba = await metaGraphRequest<{ id?: string }>(`https://graph.facebook.com/${graphVersion}/${encodeURIComponent(identifiers.wabaId)}?fields=id`, exchange.accessToken);
+    if (waba.id !== identifiers.wabaId) throw Object.assign(new Error('Meta WABA ownership could not be confirmed.'), { metaCode: 'WABA_OWNERSHIP_MISMATCH', stage: 'asset_validation' });
+    const allPhoneNumbers = await discoverCustomerPhoneNumbers(graphVersion, identifiers.wabaId, exchange.accessToken);
+    const eligibleNumbers = allPhoneNumbers.filter((item) => !item.code_verification_status || String(item.code_verification_status).toUpperCase() === 'VERIFIED');
+    if (!eligibleNumbers.length) throw Object.assign(new Error('The selected WABA has no verified WhatsApp phone numbers.'), { metaCode: 'NO_ELIGIBLE_PHONE_NUMBERS', stage: 'asset_validation' });
+    const eventSelected = identifiers.phoneNumberId;
+    if (eventSelected && !eligibleNumbers.some((item) => item.id === eventSelected)) throw Object.assign(new Error('The SDK phone number does not belong to the authorized WABA.'), { metaCode: 'PHONE_NUMBER_NOT_IN_WABA', stage: 'asset_validation' });
+    const options = eligibleNumbers.map((item) => ({
+      id: item.id, displayPhoneNumber: String(item.display_phone_number || ''), verifiedName: String(item.verified_name || ''),
+      qualityRating: String(item.quality_rating || ''), codeVerificationStatus: String(item.code_verification_status || ''), platformType: String(item.platform_type || ''),
+    }));
+    const tokenExpirySeconds = [tokenValidation.expiresAtSeconds, tokenValidation.dataAccessExpiresAtSeconds].filter((value) => value > 0).sort((a, b) => a - b)[0] || 0;
+    const tokenExpiresAt = tokenExpirySeconds > 0 ? new Date(tokenExpirySeconds * 1000) : exchange.expiresInSeconds ? new Date(Date.now() + exchange.expiresInSeconds * 1000) : null;
+    const scopes = tokenValidation.scopes;
+    const credentialRef = embeddedSignupSessionCredentialRef(stateHash);
+    await credentialRef.set({ customerBusinessTokenEncrypted: encryptCustomerToken(exchange.accessToken, masterKey), tokenEncryptionVersion: 'v1', createdAt: FieldValue.serverTimestamp() });
+    const nextSession = { ...session!, wabaId: identifiers.wabaId, businessId: identifiers.businessId || '', phoneOptions: options, grantedPermissions: scopes.filter((scope): scope is string => typeof scope === 'string'), tokenExpiresAt, status: 'awaiting_phone_selection', stage: 'asset_validation', updatedAt: FieldValue.serverTimestamp(), requestId };
+    await sessionRef.set(nextSession, { merge: true });
+    const selectedNumberId = options.length === 1 ? String(options[0].id) : '';
+    if (selectedNumberId) {
+      const result = await finishEmbeddedSignupResponse(res, stateHash, nextSession, user, selectedNumberId);
+      return result;
+    }
+    return res.status(200).json({ data: { status: 'awaiting_phone_selection', phones: options.map(({ id, displayPhoneNumber, verifiedName, qualityRating }) => ({ id, displayPhoneNumber, verifiedName, qualityRating })) } });
+  } catch (error) {
+    const safe = sanitizeMetaError(error, [String(req.body.code || ''), META_APP_ID ? `${META_APP_ID}|${await getRuntimeSecret('META_APP_SECRET')}` : '']);
+    const stage = error && typeof error === 'object' && typeof (error as Record<string, unknown>).stage === 'string' ? String((error as Record<string, unknown>).stage) : 'authorization_exchange';
+    await sessionRef.set({ status: 'failed', stage, errorCategory: safe.category || 'META_AUTHORIZATION_FAILED', lastHttpStatus: safe.httpStatus ?? null, lastMetaCode: safe.metaCode ?? null, lastMetaSubcode: safe.metaSubcode ?? null, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    logger.warn('Meta Embedded Signup authorization could not be validated.', { correlationId: requestId, workspaceId: session?.workspaceId, userUid: user.uid, stage, category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    return res.status(502).json({ error: { code: 'EMBEDDED_SIGNUP_AUTHORIZATION_FAILED', message: embeddedErrorCategory(error).message, correlationId: requestId } });
   }
+});
+
+app.post('/api/meta/embedded-signup/select-phone', async (req, res) => {
+  const user = await verifySignupBearer(req, res);
+  if (!user) return;
+  let stateHash: string;
+  try { stateHash = hashSignupState(req.body?.state); } catch { return res.status(400).json({ error: { code: 'INVALID_SIGNUP_STATE', message: 'Signup session is invalid.' } }); }
+  const sessionSnapshot = await db.doc(`meta_js_signup_sessions/${stateHash}`).get();
+  const session = sessionSnapshot.data();
+  if (!sessionSnapshot.exists || session?.userUid !== user.uid || !(session.expiresAt instanceof Date ? session.expiresAt.getTime() : session.expiresAt?.toMillis?.()) || Number(session.expiresAt instanceof Date ? session.expiresAt.getTime() : session.expiresAt.toMillis()) <= Date.now()) return res.status(409).json({ error: { code: 'SIGNUP_SESSION_INVALID', message: 'Signup session expired. Start again.' } });
+  if (!await embeddedSignupSessionIsAuthorized(session, user.uid)) return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_NOT_AUTHORIZED', message: 'Workspace access or internal signup authorization changed. Start a new authorized session.' } });
+  if (!['awaiting_phone_selection', 'action_required', 'registering_number', 'configuring_webhooks'].includes(String(session.status))) return res.status(409).json({ error: { code: 'SIGNUP_SESSION_STATE_INVALID', message: 'This signup session cannot select a phone number.' } });
+  const phoneNumberId = typeof req.body?.phoneNumberId === 'string' ? req.body.phoneNumberId : '';
+  if (!session.phoneOptions?.some((phone: Record<string, unknown>) => phone.id === phoneNumberId)) return res.status(400).json({ error: { code: 'PHONE_NOT_IN_AUTHORIZED_WABA', message: 'Choose a phone number returned from the authorized WhatsApp Business Account.' } });
+  const secret = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  const credential = await embeddedSignupSessionCredentialRef(stateHash).get();
+  if (!secret || typeof credential.get('customerBusinessTokenEncrypted') !== 'string') return res.status(409).json({ error: { code: 'SIGNUP_CREDENTIAL_EXPIRED', message: 'Temporary authorization expired. Start a new signup session.' } });
+  return finishEmbeddedSignupResponse(res, stateHash, session, user, phoneNumberId);
+});
+
+app.post('/api/meta/embedded-signup/register-number', async (req, res) => {
+  const user = await verifySignupBearer(req, res);
+  if (!user) return;
+  let stateHash: string;
+  let pin: string;
+  try { stateHash = hashSignupState(req.body?.state); pin = validateRegistrationPin(req.body?.pin); }
+  catch { return res.status(400).json({ error: { code: 'INVALID_REGISTRATION_REQUEST', message: 'A valid signup session and six-digit PIN are required.' } }); }
+  const sessionSnapshot = await db.doc(`meta_js_signup_sessions/${stateHash}`).get();
+  const session = sessionSnapshot.data();
+  if (!sessionSnapshot.exists || session?.userUid !== user.uid || session.status !== 'action_required' || session.action !== 'register_number' || !session.selectedPhoneNumberId) return res.status(409).json({ error: { code: 'REGISTRATION_NOT_AVAILABLE', message: 'Number registration is not available for this session.' } });
+  const expires = session.expiresAt instanceof Date ? session.expiresAt.getTime() : session.expiresAt?.toMillis?.() || 0;
+  if (expires <= Date.now()) return res.status(409).json({ error: { code: 'SIGNUP_SESSION_EXPIRED', message: 'Signup session expired. Start again.' } });
+  if (!await embeddedSignupSessionIsAuthorized(session, user.uid)) return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_NOT_AUTHORIZED', message: 'Workspace access or internal signup authorization changed. Start a new authorized session.' } });
+  const secret = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  const credential = await embeddedSignupSessionCredentialRef(stateHash).get();
+  if (!secret || typeof credential.get('customerBusinessTokenEncrypted') !== 'string') return res.status(409).json({ error: { code: 'SIGNUP_CREDENTIAL_EXPIRED', message: 'Temporary authorization expired. Start a new signup session.' } });
+  const token = decryptCustomerToken(credential.get('customerBusinessTokenEncrypted'), secret);
+  const version = graphVersionOrDefault(session.graphApiVersion, 'v27.0');
+  const phoneState = await getSignupPhoneStatus(version, String(session.selectedPhoneNumberId), token);
+  if (metaPhoneRegistrationAction(phoneState) === 'ready') return finishEmbeddedSignupResponse(res, stateHash, session, user, String(session.selectedPhoneNumberId));
+  if (String(phoneState.code_verification_status || '').toUpperCase() !== 'VERIFIED' || !['PENDING', 'UNVERIFIED'].includes(String(phoneState.status || '').toUpperCase())) return res.status(409).json({ error: { code: 'NUMBER_REGISTRATION_UNSAFE', message: 'Meta has not confirmed this number is eligible for registration. No provider change was made.' } });
+  const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
+  let claimed = false;
+  await db.runTransaction(async (transaction) => {
+    const latest = await transaction.get(sessionRef);
+    if (!latest.exists || latest.get('userUid') !== user.uid || latest.get('status') !== 'action_required' || latest.get('action') !== 'register_number' || latest.get('registrationRequestedAt')) return;
+    transaction.update(sessionRef, { status: 'registering_number', stage: 'number_registration', action: 'registration_pending', registrationAttemptStartedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+    claimed = true;
+  });
+  if (!claimed) return res.status(409).json({ error: { code: 'REGISTRATION_ALREADY_IN_PROGRESS', message: 'A number registration attempt is already in progress or has been accepted. Check its status before retrying.' } });
+  try {
+    await metaGraphRequest(`https://graph.facebook.com/${version}/${encodeURIComponent(String(session.selectedPhoneNumberId))}/register`, token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', pin }) });
+  } catch (error) {
+    const safe = sanitizeMetaError(error, [token, pin]);
+    logger.warn('Meta phone registration did not complete.', { correlationId: crypto.randomUUID(), workspaceId: session.workspaceId, userUid: user.uid, stage: 'number_registration', category: safe.category, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    const definitivelyRejected = typeof safe.httpStatus === 'number' && safe.httpStatus >= 400 && safe.httpStatus < 500;
+    await sessionRef.set(definitivelyRejected
+      ? { status: 'action_required', action: 'register_number', registrationAttemptStartedAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }
+      : { status: 'registering_number', action: 'registration_pending', registrationRequestedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    if (!definitivelyRejected) return res.status(202).json({ data: { status: 'registering_number', action: 'registration_pending', phoneNumberId: String(session.selectedPhoneNumberId), message: 'Meta did not return a definitive registration result. Konnector will not submit this operation again automatically. Check the number status or contact support.' } });
+    return res.status(502).json({ error: { code: 'NUMBER_REGISTRATION_FAILED', message: 'Meta did not confirm number registration. Check the PIN or contact Meta support.' } });
+  }
+  await sessionRef.set({ status: 'registering_number', stage: 'number_registration', registrationRequestedAt: FieldValue.serverTimestamp(), action: 'registration_pending', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  let registrationStatus: Record<string, unknown>;
+  try { registrationStatus = await getSignupPhoneStatus(version, String(session.selectedPhoneNumberId), token); }
+  catch { return res.status(202).json({ data: { status: 'registering_number', action: 'registration_pending', phoneNumberId: String(session.selectedPhoneNumberId), message: 'Meta accepted the registration request. Konnector will not submit it again automatically; check the number status shortly.' } }); }
+  const registered = metaPhoneRegistrationAction(registrationStatus) === 'ready';
+  if (!registered) return res.status(202).json({ data: { status: 'registering_number', action: 'registration_pending', phoneNumberId: String(session.selectedPhoneNumberId), message: 'Meta accepted the registration request. Konnector will connect the number after Meta confirms its status; check again shortly.' } });
+  return finishEmbeddedSignupResponse(res, stateHash, { ...session, status: 'registering_number', registrationRequestedAt: new Date() }, user, String(session.selectedPhoneNumberId));
+});
+
+app.post('/api/meta/embedded-signup/cancel', async (req, res) => {
+  const user = await verifySignupBearer(req, res);
+  if (!user) return;
+  let stateHash: string;
+  try { stateHash = hashSignupState(req.body?.state); } catch { return res.status(400).json({ error: { code: 'INVALID_SIGNUP_STATE', message: 'Signup session is invalid.' } }); }
+  const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
+  let cancelled = false;
+  await db.runTransaction(async (transaction) => {
+    const session = await transaction.get(sessionRef);
+    if (!session.exists || session.get('userUid') !== user.uid || ['connected', 'cancelled'].includes(String(session.get('status')))) return;
+    const data = session.data() || {};
+    const workspaceId = String(data.workspaceId || '');
+    const wabaId = String(data.wabaId || '');
+    const phoneNumberId = String(data.selectedPhoneNumberId || '');
+    const integrationId = wabaId && phoneNumberId ? `meta_${crypto.createHash('sha256').update(`${wabaId}:${phoneNumberId}`).digest('hex').slice(0, 32)}` : '';
+    const pointerRef = embeddedSignupActiveSessionRef(user.uid, workspaceId);
+    const privateCredentialRef = embeddedSignupSessionCredentialRef(stateHash);
+    const wabaBindingRef = wabaId ? db.doc(`meta_waba_bindings/${crypto.createHash('sha256').update(wabaId).digest('hex')}`) : null;
+    const phoneBindingRef = phoneNumberId ? db.doc(`meta_phone_bindings/${crypto.createHash('sha256').update(phoneNumberId).digest('hex')}`) : null;
+    const integrationRef = integrationId ? db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`) : null;
+    const [pointer, credential, wabaBinding, phoneBinding, integration] = await Promise.all([
+      transaction.get(pointerRef), transaction.get(privateCredentialRef),
+      wabaBindingRef ? transaction.get(wabaBindingRef) : Promise.resolve(null),
+      phoneBindingRef ? transaction.get(phoneBindingRef) : Promise.resolve(null),
+      integrationRef ? transaction.get(integrationRef) : Promise.resolve(null),
+    ]);
+    transaction.update(sessionRef, { status: 'cancelled', stage: 'cancelled', updatedAt: FieldValue.serverTimestamp() });
+    transaction.delete(privateCredentialRef);
+    if (pointer.exists && pointer.get('stateHash') === stateHash) transaction.delete(pointerRef);
+    if (wabaBindingRef && wabaBinding?.exists && wabaBinding.get('status') === 'reserved' && wabaBinding.get('stateHash') === stateHash) transaction.delete(wabaBindingRef);
+    if (phoneBindingRef && phoneBinding?.exists && phoneBinding.get('status') === 'reserved' && phoneBinding.get('stateHash') === stateHash) transaction.delete(phoneBindingRef);
+    if (integrationRef && integration?.exists && integration.get('onboardingMethod') === 'embedded_signup' && integration.get('status') !== 'connected' && integration.get('createdBy') === user.uid && integration.get('hasStoredCredentials') !== true) transaction.delete(integrationRef);
+    cancelled = true;
+  });
+  return res.json({ cancelled, providerAssetsDeleted: false });
 });
 
 // A Konnector platform administrator must independently verify customer authorization
@@ -3217,7 +3908,7 @@ app.post('/api/meta/onboarding/claim', async (req: Request, res: Response) => {
   if (!appSecret || !systemUserToken || !masterKey) {
     return res.status(503).json({ error: { code: 'META_CREDENTIALS_UNAVAILABLE', message: 'Required server credentials are not configured in Firebase Secret Manager.' } });
   }
-  const appId = process.env.META_APP_ID || '';
+  const appId = META_APP_ID;
   const graphApiVersion = process.env.META_GRAPH_API_VERSION || 'v22.0';
   if (!appId) {
     return res.status(503).json({ error: { code: 'META_CONFIGURATION_UNAVAILABLE', message: 'Meta app configuration is incomplete.' } });
@@ -3633,18 +4324,21 @@ async function resolveWebhookIntegration(
     return { doc: integrationSnapshot, workspaceId: canonicalWorkspaceId, isInternalMetaTest: true as const };
   }
 
-  if (matchingIntegrations.size !== 1) return null;
-  const integrationDoc = matchingIntegrations.docs[0];
-  if (integrationDoc.id === INTERNAL_META_TEST_INTEGRATION_ID || integrationDoc.get('internalTestAccount') === true) return null;
+  const activeMatches = matchingIntegrations.docs.filter((document) => document.get('status') === 'connected');
+  if (activeMatches.length !== 1) return null;
+  const integrationDoc = activeMatches[0];
+  if (integrationDoc.id === INTERNAL_META_TEST_INTEGRATION_ID ||
+      (integrationDoc.get('internalTestAccount') === true && integrationDoc.get('onboardingMethod') !== 'embedded_signup')) return null;
   return { doc: integrationDoc, workspaceId: integrationDoc.ref.parent.parent?.id || '', isInternalMetaTest: false as const };
 }
 
 async function processMetaTemplateStatusEvent(event: ReturnType<typeof extractMetaChanges>[number], correlationId: string): Promise<string> {
   const integrationSnapshot = await db.collectionGroup('integrations').where('wabaId', '==', event.wabaId).get();
   const candidates = integrationSnapshot.docs.filter((document) => document.get('provider') === 'whatsapp' && document.get('status') !== 'disconnected');
-  const workspaceIds = [...new Set(candidates.map((document) => document.ref.parent.parent?.id || '').filter(Boolean))];
-  const integrationIds = new Set(candidates.map((document) => `${document.ref.parent.parent?.id || ''}/${document.id}`));
-  const candidate = workspaceIds.length === 1 && integrationIds.size === 1 ? candidates[0] : null;
+  const workspaceIdForWaba = uniqueMetaAssetWorkspace(candidates.map((document) => ({
+    workspaceId: document.ref.parent.parent?.id || '', integrationId: document.id,
+  })));
+  const candidate = workspaceIdForWaba ? candidates[0] : null;
   const workspaceId = candidate?.ref.parent.parent?.id || '';
   const eventValue = event.value;
   const providerTemplateId = typeof eventValue.message_template_id === 'string'
@@ -3679,7 +4373,7 @@ async function processMetaTemplateStatusEvent(event: ReturnType<typeof extractMe
       });
     });
     logger.warn('Meta template status could not be routed to one workspace.', {
-      correlationId, wabaId: event.wabaId, candidateWorkspaceCount: workspaceIds.length, candidateIntegrationCount: integrationIds.size,
+      correlationId, wabaId: event.wabaId, candidateWorkspaceCount: new Set(candidates.map((item) => item.ref.parent.parent?.id || '').filter(Boolean)).size, candidateIntegrationCount: candidates.length,
     });
     return 'template_status_unassigned';
   }
@@ -3766,7 +4460,7 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     .where('provider', '==', 'whatsapp')
     .where('wabaId', '==', event.wabaId)
     .where('phoneNumberId', '==', event.phoneNumberId)
-    .limit(2)
+    .limit(20)
     .get();
 
   const resolvedIntegration = await resolveWebhookIntegration(event, integrationQuery);

@@ -9,9 +9,11 @@ export function isVerifiedInternalMetaIntegration(
   workspace: Workspace | null | undefined,
   integration: Integration | null | undefined,
 ): integration is Integration {
+  const isPlatformManagedTest = integration?.id === 'internal_meta_test' && integration.internalTestAccount === true;
+  const isEmbeddedSignupTest = integration?.onboardingMethod === 'embedded_signup' && integration.internalTestAccount === true && integration.mode === 'test';
   return Boolean(
     isInternalMetaTestWorkspace(workspace) &&
-    integration?.id === 'internal_meta_test' &&
+    (isPlatformManagedTest || isEmbeddedSignupTest) &&
     integration.workspaceId === workspace?.id &&
     integration.provider === 'whatsapp' &&
     integration.mode === 'test' &&
@@ -31,7 +33,9 @@ export function selectWorkspaceWhatsAppIntegration(
 ): Integration | null {
   if (!workspace) return null;
   if (isInternalMetaTestWorkspace(workspace)) {
-    return integrations.find((integration) => isVerifiedInternalMetaIntegration(workspace, integration)) || null;
+    return integrations.find((integration) => integration.id === 'internal_meta_test' && isVerifiedInternalMetaIntegration(workspace, integration))
+      || integrations.find((integration) => isVerifiedInternalMetaIntegration(workspace, integration))
+      || null;
   }
   return integrations.find((integration) =>
     integration.provider === 'whatsapp' &&

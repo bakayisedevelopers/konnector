@@ -90,6 +90,7 @@ const DEFAULT_RUNTIME: PublicRuntimeConfig = {
   apiBaseUrl: 'https://europe-west1-bakayise-konnector.cloudfunctions.net/api/v1',
   metaGraphApiVersion: 'v22.0',
   embeddedSignupEnabled: false,
+  embeddedSignupMode: 'disabled',
   billingEnabled: false,
   aiAgentsEnabled: false,
   metaAppIdConfigured: false,
