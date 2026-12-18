@@ -302,7 +302,7 @@ export async function loadWorkspaceBundle(workspaceId: string) {
       getDocs(query(collection(db, 'workspaces', workspaceId, 'webhook_deliveries'), orderBy('createdAt', 'desc'), limit(50))).catch(() => null),
       getDocs(query(collection(db, 'workspaces', workspaceId, 'usage_records'), orderBy('date', 'desc'), limit(60))),
       getDocs(query(collection(db, 'workspaces', workspaceId, 'audit_logs'), orderBy('createdAt', 'desc'), limit(60))),
-      getDocs(query(collection(db, 'workspaces', workspaceId, 'automations'), limit(30))),
+      getDocs(query(collection(db, 'workspaces', workspaceId, 'automations'), limit(100))),
       getDocs(query(collection(db, 'workspaces', workspaceId, 'ai_agents'), limit(20))),
     ]);
 

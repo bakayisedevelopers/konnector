@@ -17,7 +17,7 @@ const privacySections = [
   },
   {
     title: '3. Why information is used',
-    text: 'Information is used to authenticate users, apply workspace permissions, route WhatsApp messages and webhooks, maintain contact and conversation records, enforce recipient consent and Meta messaging rules, protect the service, provide support, calculate usage charges, process payments, and meet applicable legal obligations. Konnector does not use workspace message content to advertise to the message recipients.',
+    text: 'Information is used to authenticate users, apply workspace permissions, route WhatsApp messages and webhooks, maintain contact and conversation records, run customer-configured deterministic reply rules against incoming text messages, enforce recipient consent and Meta messaging rules, protect the service, provide support, calculate usage charges, process payments, and meet applicable legal obligations. Konnector does not use workspace message content to advertise to the message recipients or train a conversational AI model.',
   },
   {
     title: '4. Data choices and POPIA rights',
@@ -60,7 +60,7 @@ const termsSections = [
   },
   {
     title: '2. Konnector service',
-    text: 'The customer console currently supports WhatsApp Business Cloud API workspaces, contacts and consent records, approved templates, a Messages inbox, workspace-scoped API keys, webhooks, and PAYG billing. WhatsApp connection onboarding and Meta Embedded Signup are limited to authorized workspaces. Other channels, AI features, and automation tools are not currently offered in the customer console.',
+    text: 'The customer console currently supports WhatsApp Business Cloud API workspaces, contacts and consent records, approved templates, a Messages inbox, workspace-scoped API keys, webhooks, deterministic workspace-scoped WhatsApp reply automations, and PAYG billing. WhatsApp connection onboarding and Meta Embedded Signup are limited to authorized workspaces. Other channels and conversational AI features are not currently offered in the customer console.',
   },
   {
     title: '3. Your data and instructions',
@@ -68,7 +68,7 @@ const termsSections = [
   },
   {
     title: '4. WhatsApp messaging rules',
-    text: 'You must obtain and retain the recipient opt-in required for your WhatsApp messages, honor opt-outs, use approved templates when required outside Meta’s 24-hour customer service window, and comply with WhatsApp Business Messaging and Commerce policies and applicable law. You may not send unlawful, deceptive, harassing, or unsolicited bulk messages, or use Konnector to bypass Meta restrictions. Meta may reject, pause, or disable templates, numbers, or accounts.',
+    text: 'You must obtain and retain the recipient opt-in required for your WhatsApp messages, honor opt-outs, review and maintain any automated reply rules you enable, use approved templates when required outside Meta’s 24-hour customer service window, and comply with WhatsApp Business Messaging and Commerce policies and applicable law. You may not send unlawful, deceptive, harassing, or unsolicited bulk messages, or use Konnector to bypass Meta restrictions. Meta may reject, pause, or disable templates, numbers, or accounts.',
   },
   {
     title: '5. PAYG pricing and billing',

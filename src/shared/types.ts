@@ -277,7 +277,14 @@ export interface AutomationRule {
   name: string;
   trigger: 'message.received' | 'booking.created' | 'order.updated' | 'appointment.reminder' | 'lead.captured';
   actionType: 'auto_reply' | 'route_agent' | 'escalate_human' | 'webhook_call' | 'ai_agent';
+  matchMode?: 'any_text' | 'contains' | 'exact' | 'starts_with';
+  matchText?: string;
+  replyText?: string;
+  priority?: number;
   enabled: boolean;
+  lastRunStatus?: 'sent' | 'skipped' | 'failed' | 'needs_review';
+  lastRunAt?: unknown;
+  lastRunSummary?: string;
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;

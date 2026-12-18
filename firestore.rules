@@ -378,13 +378,28 @@ service cloud.firestore {
 
     function isValidAutomationRule(data, workspaceId) {
       return data.keys().hasAll(['id', 'workspaceId', 'name', 'trigger', 'actionType', 'enabled', 'createdBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'workspaceId', 'name', 'trigger', 'actionType', 'enabled', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'workspaceId', 'name', 'trigger', 'actionType', 'matchMode', 'matchText', 'replyText', 'priority', 'enabled', 'lastRunStatus', 'lastRunAt', 'lastRunSummary', 'createdBy', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.workspaceId == workspaceId &&
         isBoundedString(data.name, 2, 100) &&
         (data.trigger in ['message.received', 'booking.created', 'order.updated', 'appointment.reminder', 'lead.captured']) &&
         (data.actionType in ['auto_reply', 'route_agent', 'escalate_human', 'webhook_call', 'ai_agent']) &&
+        (!('matchMode' in data) || data.matchMode in ['any_text', 'contains', 'exact', 'starts_with']) &&
+        (!('matchText' in data) || (data.matchText is string && data.matchText.size() <= 100)) &&
+        (!('replyText' in data) || (data.replyText is string && data.replyText.size() <= 1000)) &&
+        (!('priority' in data) || (data.priority is int && data.priority >= 0 && data.priority <= 1000)) &&
         data.enabled is bool &&
+        (!('lastRunStatus' in data) || data.lastRunStatus in ['sent', 'skipped', 'failed', 'needs_review']) &&
+        (!('lastRunAt' in data) || data.lastRunAt is timestamp) &&
+        isOptionalBoundedString(data, 'lastRunSummary', 180) &&
+        (!data.enabled || (
+          data.trigger == 'message.received' && data.actionType == 'auto_reply' &&
+          ('replyText' in data) && data.replyText is string && data.replyText.size() >= 1 && data.replyText.size() <= 1000 &&
+          (!('matchMode' in data) || data.matchMode in ['any_text', 'contains', 'exact', 'starts_with']) &&
+          ((('matchMode' in data) && data.matchMode == 'any_text') ||
+           (!('matchMode' in data) && !('matchText' in data)) ||
+           (('matchText' in data) && data.matchText is string && data.matchText.size() >= 1 && data.matchText.size() <= 100))
+        )) &&
         isValidId(data.createdBy) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -615,6 +630,7 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
+          !('lastRunStatus' in incoming()) && !('lastRunAt' in incoming()) && !('lastRunSummary' in incoming()) &&
           (isWorkspaceDeveloper(workspaceId) || isAdmin());
         allow update: if integrationId != 'internal_meta_test' && isVerifiedUser() && isValidId(workspaceId) && isValidId(integrationId) &&
           isValidIntegration(incoming(), workspaceId) && (
@@ -871,10 +887,17 @@ service cloud.firestore {
               incoming().createdBy == existing().createdBy &&
               incoming().createdAt == existing().createdAt &&
               incoming().updatedAt == request.time &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'trigger', 'actionType', 'enabled', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'trigger', 'actionType', 'matchMode', 'matchText', 'replyText', 'priority', 'enabled', 'updatedAt'])
             )
           );
         allow delete: if isValidId(workspaceId) && isValidId(automationId) && (isWorkspaceAdmin(workspaceId) || isAdmin());
+
+        match /runs/{runId} {
+          allow get, list: if isValidId(workspaceId) && isValidId(automationId) && isValidId(runId) &&
+            (isWorkspaceDeveloper(workspaceId) || isAdmin());
+          // Reply runs are immutable to clients. Only the trusted webhook worker may write them.
+          allow create, update, delete: if false;
+        }
       }
 
       match /ai_agents/{agentId} {

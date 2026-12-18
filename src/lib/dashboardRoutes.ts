@@ -8,6 +8,7 @@ export type DashboardRouteTab =
   | 'templates'
   | 'api-keys'
   | 'webhooks'
+  | 'automations'
   | 'docs'
   | 'billing'
   | 'settings'
@@ -27,6 +28,7 @@ const PATHS: Record<Exclude<DashboardRouteTab, 'workspace-details'>, string> = {
   templates: '/templates',
   'api-keys': '/api-keys',
   webhooks: '/webhooks',
+  automations: '/automations',
   docs: '/docs',
   billing: '/billing',
   settings: '/account',

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
   Building2,
+  Bot,
   ChevronLeft,
   ChevronRight,
   Contact2,
@@ -28,6 +29,7 @@ import { db } from '../../lib/firebase.ts';
 import { canManageWorkspaceSettings } from '../../shared/constants.ts';
 import { BrandMark } from '../BrandMark.tsx';
 import { ApiKeysView } from './ApiKeysView.tsx';
+import { AutomationsAndAiView } from './AutomationsAndAiView.tsx';
 import { BillingView } from './BillingView.tsx';
 import { ContactsView } from './ContactsView.tsx';
 import { DeveloperDocsView } from './DeveloperDocsView.tsx';
@@ -49,6 +51,7 @@ const NAV_ITEMS: { id: NavTabId; label: string; icon: React.ComponentType<{ clas
   { id: 'workspaces', label: 'Workspaces', icon: Building2 },
   { id: 'integrations', label: 'Integrations', icon: Plug },
   { id: 'inbox', label: 'Messages', icon: Inbox },
+  { id: 'automations', label: 'Reply Automations', icon: Bot },
   { id: 'contacts', label: 'Contacts', icon: Contact2 },
   { id: 'templates', label: 'Message Templates', icon: FileText },
   { id: 'api-keys', label: 'API Keys', icon: KeyRound },
@@ -329,6 +332,7 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
           {activeTab === 'workspaces' && <WorkspacesView onOpenDetails={openWorkspaceDetails} />}
           {activeTab === 'integrations' && <IntegrationsView onOpenDocs={() => selectTab('docs')} />}
           {activeTab === 'inbox' && <UnifiedInboxView onOpenContacts={() => selectTab('contacts')} />}
+          {activeTab === 'automations' && <AutomationsAndAiView section="automations" />}
           {activeTab === 'contacts' && <ContactsView />}
           {activeTab === 'templates' && <TemplatesView />}
           {activeTab === 'api-keys' && <ApiKeysView />}

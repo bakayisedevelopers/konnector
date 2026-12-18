@@ -7,6 +7,7 @@ import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { defineSecret } from 'firebase-functions/params';
 import { onRequest } from 'firebase-functions/v2/https';
+import { onDocumentCreated } from 'firebase-functions/v2/firestore';
 import { onTaskDispatched } from 'firebase-functions/v2/tasks';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as logger from 'firebase-functions/logger';
@@ -38,6 +39,7 @@ import { hasCurrentWhatsAppConsent } from './consent.js';
 import { extractGrantedPermissions, INTERNAL_META_TEST_CONFIG_PATH, INTERNAL_META_TEST_INTEGRATION_ID, internalMetaConfigMatchesDocuments, internalMetaTestDocumentPaths, isCanonicalInternalMetaTestAsset, maskE164, normalizeE164, resolveInternalMetaWebhookTarget, resolveVerifiedInternalMetaBinding, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from './metaInternalTest.js';
 import { CANONICAL_META_REVIEW_WORKSPACE_ID, isCanonicalMetaReviewWorkspace, isEligibleExistingAuthUser, isMetaReviewMemberRole, metaReviewMembershipAuditAction, parseMetaReviewMemberIdentifier } from './metaReviewMembership.js';
 import { encodeMetaWebhookTaskBody, findMetaContactByPhone, findMetaConversation, isCustomerServiceWindowActive, META_WEBHOOK_TASK_QUEUE_NAME, metaPhoneLookupVariants, metaWebhookCorrelationId, nextCustomerServiceWindow, normalizeMetaPhone, parseMetaMessageTimestamp, timestampToMillis } from './metaMessageRouting.js';
+import { isConfiguredWhatsAppReplyRule, matchesWhatsAppReplyRule, whatsappAutomationRunId } from './whatsappAutomation.js';
 export { syncBakayiseIdentityClaims } from './bakayiseIdentity.js';
 
 initializeApp();
@@ -4564,6 +4566,33 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     for (const [conversationId, conversationRef] of conversationRefs) {
       conversationSnapshots.set(conversationId, await transaction.get(conversationRef));
     }
+    const automationSnapshot = workspaceId && integrationDoc && event.field === 'messages' && routedMessages.length > 0
+      ? await transaction.get(db.collection(`workspaces/${workspaceId}/automations`).where('enabled', '==', true).limit(100))
+      : null;
+    const orderedReplyRules = (automationSnapshot?.docs || [])
+      .map((snapshot): Record<string, unknown> => ({ ...snapshot.data(), id: snapshot.id }))
+      .filter((rule) => isConfiguredWhatsAppReplyRule(rule))
+      .sort((left, right) => Number(left.priority || 100) - Number(right.priority || 100) ||
+        (timestampToMillis(left.createdAt) || 0) - (timestampToMillis(right.createdAt) || 0) || String(left.id).localeCompare(String(right.id)));
+    const selectedReplyRuleByMessage = new Map<string, string>();
+    for (const routedMessage of routedMessages) {
+      if (!routedMessage || routedMessage.message.type !== 'text') continue;
+      const textValue = routedMessage.message.text && typeof routedMessage.message.text === 'object'
+        ? String((routedMessage.message.text as Record<string, unknown>).body || '')
+        : '';
+      const matchingRule = orderedReplyRules.find((rule) => matchesWhatsAppReplyRule(rule, textValue));
+      if (matchingRule) selectedReplyRuleByMessage.set(String(routedMessage.message.id), String(matchingRule.id));
+    }
+    const automationRunSnapshots = new Map<string, { ref: FirebaseFirestore.DocumentReference; snapshot: FirebaseFirestore.DocumentSnapshot }>();
+    for (const routedMessage of routedMessages) {
+      if (!routedMessage) continue;
+      const messageId = String(routedMessage.message.id);
+      const automationId = selectedReplyRuleByMessage.get(messageId);
+      if (!automationId) continue;
+      const runId = whatsappAutomationRunId(String(workspaceId), automationId, messageId);
+      const ref = db.doc(`workspaces/${workspaceId}/automations/${automationId}/runs/${runId}`);
+      automationRunSnapshots.set(messageId, { ref, snapshot: await transaction.get(ref) });
+    }
     const deletedTenantEvent = Boolean(deletedWaba?.exists);
     const eventData = {
       provider: 'whatsapp',
@@ -4709,6 +4738,22 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
         customerServiceWindowExpiresAt: windowUpdate.customerServiceWindowExpiresAt,
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
+      const automationId = selectedReplyRuleByMessage.get(messageId);
+      const automationRun = automationRunSnapshots.get(messageId);
+      if (automationId && automationRun && !automationRun.snapshot.exists) {
+        const runId = whatsappAutomationRunId(workspaceId, automationId, messageId);
+        transaction.create(automationRun.ref, {
+          id: runId,
+          workspaceId,
+          automationId,
+          integrationId: integration.id || integrationDoc.id,
+          conversationId,
+          inboundMessageId: messageId,
+          state: 'queued',
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
     }
     if (internalTestConfig?.exists && internalTestConfig.get('workspaceId') === workspaceId && internalTestConfig.get('integrationId') === integrationDoc?.id) {
       const internalUpdates: Record<string, unknown> = { lastIncomingWebhookAt: new Date().toISOString() };
@@ -4735,6 +4780,292 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
   });
   return processingOutcome;
 }
+
+type ReplyAutomationResult = 'sent' | 'skipped' | 'failed' | 'needs_review';
+
+function automationResultSummary(result: ReplyAutomationResult, reason: string): string {
+  const summaries: Record<string, string> = {
+    sent: 'Reply sent.',
+    opted_out: 'Skipped: contact opted out.',
+    window_closed: 'Skipped: customer service window is closed.',
+    billing_inactive: 'Skipped: workspace PAYG billing is not active.',
+    recipient_restricted: 'Skipped: recipient is not authorized for this integration.',
+    configuration_changed: 'Skipped: automation or connection changed before sending.',
+    contact_unavailable: 'Skipped: workspace contact could not be verified.',
+    consent_unavailable: 'Skipped: reply is not allowed by the current consent and service-window state.',
+    credentials_unavailable: 'Failed: WhatsApp credentials are unavailable.',
+    provider_rejected: 'Failed: Meta rejected the automated reply.',
+    delivery_unknown: 'Needs review: Meta delivery could not be confirmed; automatic retry was prevented.',
+    persistence_unknown: 'Needs review: Meta accepted the reply but Konnector could not confirm message storage.',
+  };
+  return (summaries[reason] || (result === 'failed' ? 'Automated reply failed.' : 'Automated reply was not sent.')).slice(0, 180);
+}
+
+async function writeAutomationResult(
+  workspaceId: string,
+  automationId: string,
+  runId: string,
+  state: ReplyAutomationResult,
+  reason: string,
+  providerMessageId?: string,
+) {
+  const batch = db.batch();
+  const now = FieldValue.serverTimestamp();
+  batch.set(db.doc(`workspaces/${workspaceId}/automations/${automationId}/runs/${runId}`), {
+    state,
+    reasonCode: reason,
+    ...(providerMessageId ? { providerMessageId } : {}),
+    summary: automationResultSummary(state, reason),
+    finishedAt: now,
+    updatedAt: now,
+  }, { merge: true });
+  batch.set(db.doc(`workspaces/${workspaceId}/automations/${automationId}`), {
+    lastRunStatus: state,
+    lastRunAt: now,
+    lastRunSummary: automationResultSummary(state, reason),
+  }, { merge: true });
+  await batch.commit();
+}
+
+async function executeWhatsAppReplyAutomationRun(workspaceId: string, automationId: string, runId: string) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(workspaceId) || !/^[A-Za-z0-9_-]{1,128}$/.test(automationId) || !/^run_[a-f0-9]{40}$/.test(runId)) return;
+  const runRef = db.doc(`workspaces/${workspaceId}/automations/${automationId}/runs/${runId}`);
+  const ruleRef = db.doc(`workspaces/${workspaceId}/automations/${automationId}`);
+  const claim = await db.runTransaction(async (transaction) => {
+    const run = await transaction.get(runRef);
+    if (!run.exists || run.get('state') !== 'queued' || run.get('workspaceId') !== workspaceId || run.get('automationId') !== automationId) {
+      return { claimed: false as const };
+    }
+    const integrationId = String(run.get('integrationId') || '');
+    const conversationId = String(run.get('conversationId') || '');
+    const inboundMessageId = String(run.get('inboundMessageId') || '');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(integrationId) || !/^[A-Za-z0-9_-]{1,128}$/.test(conversationId) || !/^[A-Za-z0-9_.:=+-]{1,256}$/.test(inboundMessageId) || inboundMessageId === '.' || inboundMessageId === '..') {
+      transaction.update(runRef, { state: 'skipped', reasonCode: 'configuration_changed', summary: automationResultSummary('skipped', 'configuration_changed'), finishedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+      transaction.set(ruleRef, { lastRunStatus: 'skipped', lastRunAt: FieldValue.serverTimestamp(), lastRunSummary: automationResultSummary('skipped', 'configuration_changed') }, { merge: true });
+      return { claimed: false as const };
+    }
+    const conversationRef = db.doc(`workspaces/${workspaceId}/conversations/${conversationId}`);
+    const messageRef = db.doc(`workspaces/${workspaceId}/messages/${inboundMessageId}`);
+    const [rule, workspace, integration, conversation, inboundMessage] = await Promise.all([
+      transaction.get(ruleRef),
+      transaction.get(db.doc(`workspaces/${workspaceId}`)),
+      transaction.get(db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`)),
+      transaction.get(conversationRef),
+      transaction.get(messageRef),
+    ]);
+    const contactId = String(conversation.get('contactId') || '');
+    const contact = contactId && /^[A-Za-z0-9_-]{1,128}$/.test(contactId)
+      ? await transaction.get(db.doc(`workspaces/${workspaceId}/contacts/${contactId}`))
+      : null;
+    const ruleData = rule.data() || {};
+    const integrationData = integration.data() || {};
+    const conversationData = conversation.data() || {};
+    const messageText = String(inboundMessage.get('text') || '');
+    const contactData = contact?.data() || {};
+    let reason = '';
+    if (!rule.exists || ruleData.workspaceId !== workspaceId || !isConfiguredWhatsAppReplyRule(ruleData) || !matchesWhatsAppReplyRule(ruleData, messageText)) reason = 'configuration_changed';
+    else if (!workspace.exists || workspace.get('status') !== 'active' || workspace.get('deletionStatus') === 'deletion_requested' || !integration.exists || integrationData.workspaceId !== workspaceId || integrationData.provider !== 'whatsapp' || integrationData.status !== 'connected' || conversationData.workspaceId !== workspaceId || conversationData.integrationId !== integrationId || !inboundMessage.exists || inboundMessage.get('workspaceId') !== workspaceId || inboundMessage.get('conversationId') !== conversationId || inboundMessage.get('direction') !== 'inbound' || !contact?.exists || contactData.workspaceId !== workspaceId) reason = 'configuration_changed';
+    else if (contactData.optInStatus === 'opted_out' || contactData.consentStatus === 'opted_out' || Boolean(contactData.consentWithdrawnAt)) reason = 'opted_out';
+    else if (!isCustomerServiceWindowActive(conversationData.customerServiceWindowExpiresAt) || timestampToMillis(conversationData.lastInboundAt) === null) reason = 'window_closed';
+    else if (integrationData.id !== integrationId || !integrationData.wabaId || !integrationData.phoneNumberId) reason = 'configuration_changed';
+    if (reason) {
+      transaction.update(runRef, { state: 'skipped', reasonCode: reason, summary: automationResultSummary('skipped', reason), finishedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+      transaction.set(ruleRef, { lastRunStatus: 'skipped', lastRunAt: FieldValue.serverTimestamp(), lastRunSummary: automationResultSummary('skipped', reason) }, { merge: true });
+      return { claimed: false as const };
+    }
+    let to = '';
+    let conversationPhone = '';
+    try {
+      to = normalizeE164(String(contactData.phone || ''));
+      conversationPhone = normalizeE164(String(conversationData.contactPhone || ''));
+    } catch {
+      transaction.update(runRef, { state: 'skipped', reasonCode: 'contact_unavailable', summary: automationResultSummary('skipped', 'contact_unavailable'), finishedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+      transaction.set(ruleRef, { lastRunStatus: 'skipped', lastRunAt: FieldValue.serverTimestamp(), lastRunSummary: automationResultSummary('skipped', 'contact_unavailable') }, { merge: true });
+      return { claimed: false as const };
+    }
+    if (to !== conversationPhone || to !== String(inboundMessage.get('from') || '')) {
+      transaction.update(runRef, { state: 'skipped', reasonCode: 'contact_unavailable', summary: automationResultSummary('skipped', 'contact_unavailable'), finishedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+      transaction.set(ruleRef, { lastRunStatus: 'skipped', lastRunAt: FieldValue.serverTimestamp(), lastRunSummary: automationResultSummary('skipped', 'contact_unavailable') }, { merge: true });
+      return { claimed: false as const };
+    }
+    transaction.update(runRef, { state: 'sending', startedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+    return {
+      claimed: true as const,
+      integrationId,
+      conversationId,
+      inboundMessageId,
+      contactId,
+      to,
+      replyText: String(ruleData.replyText).trim(),
+      graphVersion: String(integrationData.graphApiVersion || process.env.META_GRAPH_API_VERSION || 'v22.0'),
+      phoneNumberId: String(integrationData.phoneNumberId),
+      wabaId: String(integrationData.wabaId),
+    };
+  });
+  if (!claim.claimed) return;
+
+  try {
+    const billing = await billingAccountForWorkspace(workspaceId);
+    const billingData = billing.accountSnapshot?.data() || {};
+    if (!billing.workspaceSnapshot.exists || !billing.accountSnapshot?.exists || billingData.billingEnabled !== true || billingData.status !== 'active' || billing.workspaceSnapshot.get('billingStatus') !== 'active') {
+      await writeAutomationResult(workspaceId, automationId, runId, 'skipped', 'billing_inactive');
+      return;
+    }
+    const [integrationSnapshot, privateCredentialSnapshot, conversationSnapshot, ruleSnapshot] = await Promise.all([
+      db.doc(`workspaces/${workspaceId}/integrations/${claim.integrationId}`).get(),
+      db.doc(privateCredentialDocumentPath(workspaceId, claim.integrationId)).get(),
+      db.doc(`workspaces/${workspaceId}/conversations/${claim.conversationId}`).get(),
+      ruleRef.get(),
+    ]);
+    const integration = integrationSnapshot.data() || {};
+    const privateCredential = privateCredentialSnapshot.data() || {};
+    if (!integrationSnapshot.exists || integration.status !== 'connected' || integration.workspaceId !== workspaceId || !ruleSnapshot.exists || ruleSnapshot.get('enabled') !== true ||
+        !conversationSnapshot.exists || !isCustomerServiceWindowActive(conversationSnapshot.get('customerServiceWindowExpiresAt')) ||
+        !privateCredentialSnapshot.exists || privateCredential.wabaId !== claim.wabaId || privateCredential.phoneNumberId !== claim.phoneNumberId ||
+        (privateCredential.internalTestAccount === true
+          ? privateCredential.usesPlatformTestCredential !== true
+          : typeof privateCredential.customerBusinessTokenEncrypted !== 'string')) {
+      await writeAutomationResult(workspaceId, automationId, runId, 'skipped', 'configuration_changed');
+      return;
+    }
+    if (privateCredential.internalTestAccount === true) {
+      const allowedRecipients = Array.isArray(privateCredential.allowedTestRecipients) ? privateCredential.allowedTestRecipients : [];
+      if (!allowedRecipients.includes(claim.to)) {
+        await writeAutomationResult(workspaceId, automationId, runId, 'skipped', 'recipient_restricted');
+        return;
+      }
+    }
+    const contactSnapshot = await db.doc(`workspaces/${workspaceId}/contacts/${claim.contactId}`).get();
+    const contact = contactSnapshot.data() || {};
+    if (!contactSnapshot.exists || contact.workspaceId !== workspaceId || contact.optInStatus === 'opted_out' || contact.consentStatus === 'opted_out' || Boolean(contact.consentWithdrawnAt)) {
+      await writeAutomationResult(workspaceId, automationId, runId, 'skipped', contactSnapshot.exists ? 'opted_out' : 'contact_unavailable');
+      return;
+    }
+    const currentInboundTime = timestampToMillis(conversationSnapshot.get('lastInboundAt'));
+    if (!hasCurrentWhatsAppConsent(contact) && (currentInboundTime === null || !isCustomerServiceWindowActive(conversationSnapshot.get('customerServiceWindowExpiresAt')))) {
+      await writeAutomationResult(workspaceId, automationId, runId, 'skipped', 'consent_unavailable');
+      return;
+    }
+    const accessToken = await getIntegrationToken(workspaceId, claim.integrationId, integration);
+    if (!accessToken) {
+      await writeAutomationResult(workspaceId, automationId, runId, 'failed', 'credentials_unavailable');
+      return;
+    }
+    let metaResponse: globalThis.Response;
+    let metaResult: Record<string, unknown>;
+    try {
+      metaResponse = await fetch(`https://graph.facebook.com/${claim.graphVersion}/${encodeURIComponent(claim.phoneNumberId)}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: claim.to.slice(1),
+          type: 'text',
+          text: { preview_url: false, body: claim.replyText },
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      metaResult = await metaResponse.json().catch(() => ({})) as Record<string, unknown>;
+    } catch {
+      await writeAutomationResult(workspaceId, automationId, runId, 'needs_review', 'delivery_unknown');
+      logger.warn('WhatsApp reply automation delivery is unconfirmed.', { workspaceId, automationId, runId });
+      return;
+    }
+    if (!metaResponse.ok) {
+      await writeAutomationResult(workspaceId, automationId, runId, 'failed', 'provider_rejected');
+      logger.warn('Meta rejected a WhatsApp reply automation send.', { workspaceId, automationId, runId, httpStatus: metaResponse.status });
+      return;
+    }
+    const metaMessages = Array.isArray(metaResult.messages) ? metaResult.messages : [];
+    const providerMessageId = metaMessages[0] && typeof metaMessages[0] === 'object' ? String((metaMessages[0] as Record<string, unknown>).id || '') : '';
+    if (!providerMessageId) {
+      await writeAutomationResult(workspaceId, automationId, runId, 'needs_review', 'delivery_unknown');
+      return;
+    }
+    const messageId = crypto.randomBytes(16).toString('hex');
+    const timestamp = FieldValue.serverTimestamp();
+    const messageRecord = {
+      id: messageId,
+      workspaceId,
+      integrationId: claim.integrationId,
+      conversationId: claim.conversationId,
+      direction: 'outbound',
+      type: 'text',
+      text: claim.replyText,
+      status: 'sent',
+      providerMessageId,
+      isSimulated: false,
+      senderUid: 'automation',
+      automationId,
+      automationRunId: runId,
+      createdAt: timestamp,
+    };
+    const batch = db.batch();
+    batch.create(db.doc(`workspaces/${workspaceId}/messages/${messageId}`), messageRecord);
+    batch.set(db.doc(`workspaces/${workspaceId}/conversations/${claim.conversationId}/messages/${messageId}`), messageRecord);
+    batch.set(db.doc(`workspaces/${workspaceId}/conversations/${claim.conversationId}`), {
+      lastMessagePreview: claim.replyText.slice(0, 120),
+      lastMessageAt: timestamp,
+      updatedAt: timestamp,
+    }, { merge: true });
+    batch.set(runRef, {
+      state: 'sent',
+      reasonCode: 'sent',
+      summary: automationResultSummary('sent', 'sent'),
+      outboundMessageId: messageId,
+      providerMessageId,
+      finishedAt: timestamp,
+      updatedAt: timestamp,
+    }, { merge: true });
+    batch.set(ruleRef, {
+      lastRunStatus: 'sent',
+      lastRunAt: timestamp,
+      lastRunSummary: automationResultSummary('sent', 'sent'),
+    }, { merge: true });
+    const auditId = crypto.randomBytes(12).toString('hex');
+    batch.set(db.doc(`workspaces/${workspaceId}/audit_logs/${auditId}`), {
+      id: auditId,
+      workspaceId,
+      actorUid: 'automation',
+      actorName: 'WhatsApp Reply Automation',
+      action: 'automation.reply_sent',
+      resourceType: 'message',
+      resourceId: messageId,
+      summary: `Automation ${automationId} sent a WhatsApp text reply.`,
+      createdAt: timestamp,
+    });
+    try {
+      await batch.commit();
+    } catch {
+      await writeAutomationResult(workspaceId, automationId, runId, 'needs_review', 'persistence_unknown').catch(() => undefined);
+      logger.error('WhatsApp reply automation accepted by Meta but persistence failed.', { workspaceId, automationId, runId });
+      return;
+    }
+    logger.info('WhatsApp reply automation sent.', { workspaceId, automationId, runId, outboundMessageId: messageId });
+  } catch (error) {
+    await writeAutomationResult(workspaceId, automationId, runId, 'failed', 'configuration_changed').catch(() => undefined);
+    logger.error('WhatsApp reply automation failed before confirmed delivery.', {
+      workspaceId,
+      automationId,
+      runId,
+      errorType: error instanceof Error ? error.name : 'UnknownError',
+    });
+  }
+}
+
+export const processWhatsAppReplyAutomation = onDocumentCreated(
+  {
+    document: 'workspaces/{workspaceId}/automations/{automationId}/runs/{runId}',
+    region: 'europe-west1',
+    secrets: [KONNECTOR_SECRETS],
+    retry: true,
+  },
+  async (event) => {
+    const { workspaceId, automationId, runId } = event.params;
+    await executeWhatsAppReplyAutomationRun(workspaceId, automationId, runId);
+  },
+);
 
 // 2nd-Gen Meta Webhook Gateway
 export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECTOR_SECRETS] }, async (req, res) => {
