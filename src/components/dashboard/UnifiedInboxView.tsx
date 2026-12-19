@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   Clock,
   FileText,
   Image as ImageIcon,
@@ -31,6 +32,8 @@ import type { Conversation, Message, MessageType } from '../../shared/types.ts';
 export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => void }) {
   const { activeWorkspace, activeRole, user, bundle, apiFetch, refreshBundle } = useApp();
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(false);
   const [conversationOverride, setConversationOverride] = useState<Conversation | null>(null);
   const [search, setSearch] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
@@ -51,7 +54,17 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
     customerServiceWindowExpiresAt: unknown;
   } | null>(null);
 
-  const selectedConv = selectedConvId
+  useEffect(() => {
+    const mobileQuery = window.matchMedia('(max-width: 1023px)');
+    const updateViewport = () => setIsMobileViewport(mobileQuery.matches);
+    updateViewport();
+    mobileQuery.addEventListener('change', updateViewport);
+    return () => mobileQuery.removeEventListener('change', updateViewport);
+  }, []);
+
+  const selectedConv = isMobileViewport && !mobileChatOpen
+    ? null
+    : selectedConvId
     ? bundle.conversations.find((conversation) => conversation.id === selectedConvId)
       || (conversationOverride?.id === selectedConvId ? conversationOverride : null)
     : bundle.conversations[0] || null;
@@ -182,6 +195,7 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
       if (existingConversation) {
         setSelectedConvId(existingConversation.id);
         setConversationOverride({ ...existingConversation.data(), id: existingConversation.id } as Conversation);
+        setMobileChatOpen(true);
         setSelectedContactId('');
         setShowNewThread(false);
         await refreshBundle();
@@ -211,6 +225,7 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
         contactId: selectedContact.id, contactName: selectedContact.name, contactPhone: selectedContact.phone,
         channel: 'whatsapp', status: 'open', unreadCount: 0, createdAt: new Date(), updatedAt: new Date(),
       });
+      setMobileChatOpen(true);
       setSelectedContactId('');
       setShowNewThread(false);
       await refreshBundle();
@@ -281,6 +296,7 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
   const selectConversation = (conversationId: string) => {
     setSelectedConvId(conversationId);
     setConversationOverride(null);
+    setMobileChatOpen(true);
     const conversation = bundle.conversations.find((item) => item.id === conversationId);
     if (conversation && conversation.unreadCount > 0) {
       void updateDoc(doc(db, 'workspaces', activeWorkspace.id, 'conversations', conversationId), {
@@ -292,7 +308,7 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 max-w-full flex-col gap-3 overflow-hidden">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className={`${isMobileViewport && mobileChatOpen ? 'hidden' : 'flex'} flex-col justify-between gap-3 sm:flex-row sm:items-center lg:flex`}>
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
             Messages
@@ -336,9 +352,9 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 w-full min-w-0 max-w-full grid-cols-1 grid-rows-[minmax(120px,0.38fr)_minmax(0,1fr)] overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:grid-rows-1 lg:grid-cols-[minmax(240px,0.85fr)_minmax(0,2fr)]">
+      <div className="grid min-h-0 flex-1 w-full min-w-0 max-w-full grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 lg:grid-rows-1 lg:grid-cols-[minmax(240px,0.85fr)_minmax(0,2fr)]">
         {/* Conversation List */}
-        <div className="flex min-h-0 max-h-[280px] min-w-0 flex-col border-b border-slate-200 dark:border-slate-800 lg:max-h-none lg:border-b-0 lg:border-r">
+        <div className="hidden min-h-0 max-h-none min-w-0 flex-col border-b border-slate-200 dark:border-slate-800 lg:flex lg:border-b-0 lg:border-r">
           <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
             <input
               type="search"
@@ -388,8 +404,57 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
           </div>
         </div>
 
+        {/* WhatsApp-style mobile chat list. Desktop continues to use the list above. */}
+        <div className={`${mobileChatOpen ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col lg:hidden`}>
+          <div className="border-b border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search chats"
+              aria-label="Search chats"
+              className="w-full rounded-full border border-slate-200 bg-white px-4 py-2.5 text-sm outline-none focus:border-lime-400 dark:border-slate-700 dark:bg-slate-900"
+            />
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto scrollbar-hidden divide-y divide-slate-100 dark:divide-slate-800">
+            {filteredConversations.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center text-slate-500">
+                <span className="flex h-14 w-14 items-center justify-center rounded-full bg-lime-100 text-xl font-semibold text-emerald-800 dark:bg-lime-950/50 dark:text-lime-300">K</span>
+                <p className="text-sm font-medium text-slate-700 dark:text-slate-300">No chats yet</p>
+                <p className="max-w-xs text-xs">Start a chat with a saved contact to see your WhatsApp conversations here.</p>
+              </div>
+            ) : filteredConversations.map((conv) => {
+              const initials = conv.contactName.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase() || '?';
+              const lastActivity = timestampToDate(conv.updatedAt);
+              const activityLabel = lastActivity
+                ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(lastActivity)
+                : '';
+              return (
+                <button
+                  key={conv.id}
+                  type="button"
+                  onClick={() => selectConversation(conv.id)}
+                  className="flex w-full min-w-0 items-center gap-3 px-3.5 py-3.5 text-left transition-colors hover:bg-lime-50/70 dark:hover:bg-lime-950/20"
+                >
+                  <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-900 dark:bg-emerald-950 dark:text-lime-300" aria-hidden="true">{initials}</span>
+                  <span className="min-w-0 flex-1 border-b border-slate-100 pb-0.5 dark:border-slate-800">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">{conv.contactName}</span>
+                      <span className={`shrink-0 text-[10px] ${conv.unreadCount > 0 ? 'font-semibold text-emerald-700 dark:text-lime-400' : 'text-slate-500'}`}>{activityLabel}</span>
+                    </span>
+                    <span className="mt-1 flex items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 truncate text-xs text-slate-600 dark:text-slate-400">{conv.lastMessagePreview || conv.contactPhone || 'No messages yet'}</span>
+                      {conv.unreadCount > 0 && <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-lime-400 px-1.5 text-[10px] font-bold text-slate-950">{conv.unreadCount > 99 ? '99+' : conv.unreadCount}</span>}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {/* Message Thread & Composer */}
-        <div className="flex min-h-0 min-w-0 flex-col overflow-hidden lg:border-b-0">
+        <div className={`${mobileChatOpen ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-col overflow-hidden lg:flex lg:border-b-0`}>
           {!selectedConv ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2 text-slate-500">
               <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -401,11 +466,16 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
             </div>
           ) : (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800 sm:px-5">
-                <div className="min-w-0 max-w-full">
-                  <div className="break-words text-sm font-semibold text-slate-900 dark:text-slate-100 [overflow-wrap:anywhere]">
-                    {selectedConv.contactName} · <span className="font-mono text-xs">{selectedConv.contactPhone}</span>
-                  </div>
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-3 py-3.5 dark:border-slate-800 sm:px-5">
+                <div className="flex min-w-0 max-w-full items-center gap-2">
+                  <button type="button" onClick={() => setMobileChatOpen(false)} aria-label="Back to chats" className="-ml-1 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 lg:hidden">
+                    <ArrowLeft className="h-5 w-5" />
+                  </button>
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-xs font-semibold text-emerald-900 dark:bg-emerald-950 dark:text-lime-300 lg:hidden" aria-hidden="true">{selectedConv.contactName.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase() || '?'}</span>
+                  <div className="min-w-0 max-w-full">
+                    <div className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100 lg:break-words lg:[overflow-wrap:anywhere]">
+                      {selectedConv.contactName}<span className="hidden lg:inline"> · </span><span className="block truncate font-mono text-[11px] font-normal text-slate-500 lg:inline lg:text-xs">{selectedConv.contactPhone}</span>
+                    </div>
                   <div
                     className={`inline-flex items-center gap-1.5 text-xs mt-0.5 ${
                       windowState.active
@@ -421,6 +491,7 @@ export function UnifiedInboxView({ onOpenContacts }: { onOpenContacts: () => voi
                       {windowState.expiryLabel}
                     </div>
                   )}
+                  </div>
                 </div>
 
               </div>
