@@ -12,13 +12,29 @@ export function ApiKeysView() {
   const selectedScopes = ['messages:write'];
   const [expiresAt, setExpiresAt] = useState('');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revealedKeyId, setRevealedKeyId] = useState<string | null>(null);
+  const [revealedKeyWorkspaceId, setRevealedKeyWorkspaceId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedSavedKeyId, setCopiedSavedKeyId] = useState<string | null>(null);
+  const [copyingKeyId, setCopyingKeyId] = useState<string | null>(null);
+  const [revealedKeyCanBeRecovered, setRevealedKeyCanBeRecovered] = useState(true);
   const [codeLang, setCodeLang] = useState<'JavaScript' | 'Node.js' | 'Firebase Functions' | 'Python' | 'PHP' | 'cURL'>('cURL');
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  React.useEffect(() => {
+    if (revealedKeyWorkspaceId && activeWorkspace?.id !== revealedKeyWorkspaceId) {
+      setRevealedKey(null);
+      setRevealedKeyId(null);
+      setRevealedKeyWorkspaceId(null);
+      setRevealedKeyCanBeRecovered(true);
+      setCopiedSavedKeyId(null);
+    }
+  }, [activeWorkspace?.id, revealedKeyWorkspaceId]);
+
   if (!activeWorkspace) return null;
   const canEdit = canManageIntegrationsAndKeys(activeRole);
+  const visibleRevealedKey = revealedKeyWorkspaceId === activeWorkspace.id ? revealedKey : null;
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -27,7 +43,7 @@ export function ApiKeysView() {
     setError(null);
     const keyId = makeSafeId('key');
     try {
-      const res = await apiFetch<{ id: string; keyPrefix: string; fullKey: string }>('/api/api-keys', {
+      const res = await apiFetch<{ id: string; keyPrefix: string; fullKey: string; keyRecoverable?: boolean }>('/api/api-keys', {
         method: 'POST',
         body: JSON.stringify({
           workspaceId: activeWorkspace.id,
@@ -39,6 +55,9 @@ export function ApiKeysView() {
         }),
       });
       setRevealedKey(res.fullKey);
+      setRevealedKeyId(res.id);
+      setRevealedKeyWorkspaceId(activeWorkspace.id);
+      setRevealedKeyCanBeRecovered(res.keyRecoverable !== false);
       setName('');
       setShowCreate(false);
       await refreshBundle();
@@ -52,11 +71,14 @@ export function ApiKeysView() {
   const handleRotate = async (keyId: string) => {
     setError(null);
     try {
-      const res = await apiFetch<{ id: string; keyPrefix: string; fullKey: string }>(
+      const res = await apiFetch<{ id: string; keyPrefix: string; fullKey: string; keyRecoverable?: boolean }>(
         `/api/api-keys/${keyId}/rotate`,
         { method: 'POST', body: JSON.stringify({ workspaceId: activeWorkspace.id }) }
       );
       setRevealedKey(res.fullKey);
+      setRevealedKeyId(res.id);
+      setRevealedKeyWorkspaceId(activeWorkspace.id);
+      setRevealedKeyCanBeRecovered(res.keyRecoverable !== false);
       await refreshBundle();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to rotate key.');
@@ -67,14 +89,56 @@ export function ApiKeysView() {
     setError(null);
     try {
       await apiFetch(`/api/api-keys/${keyId}`, { method: 'DELETE', body: JSON.stringify({ workspaceId: activeWorkspace.id }) });
+      if (revealedKeyId === keyId) {
+        setRevealedKey(null);
+        setRevealedKeyId(null);
+        setRevealedKeyWorkspaceId(null);
+        setRevealedKeyCanBeRecovered(true);
+      }
       await refreshBundle();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to revoke key.');
     }
   };
 
+  const copyApiKey = async (key: string, keyId?: string) => {
+    setError(null);
+    try {
+      await navigator.clipboard.writeText(key);
+      setCopiedKey(true);
+      setCopiedSavedKeyId(keyId || null);
+      window.setTimeout(() => {
+        setCopiedKey(false);
+        setCopiedSavedKeyId(null);
+      }, 1800);
+    } catch {
+      setError('Konnector could not access the clipboard. Check your browser permissions and try again.');
+    }
+  };
+
+  const copySavedApiKey = async (keyId: string, keyPrefix: string) => {
+    setError(null);
+    setCopyingKeyId(keyId);
+    try {
+      let fullKey = visibleRevealedKey && revealedKeyId === keyId ? visibleRevealedKey : '';
+      if (!fullKey) {
+        const result = await apiFetch<{ id: string; keyPrefix: string; fullKey: string }>(`/api/api-keys/${encodeURIComponent(keyId)}/reveal`, {
+          method: 'POST',
+          body: JSON.stringify({ workspaceId: activeWorkspace.id }),
+        });
+        fullKey = result.fullKey;
+      }
+      if (!fullKey.startsWith(keyPrefix)) throw new Error('The API key returned by the server did not match this key record.');
+      await copyApiKey(fullKey, keyId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to copy this API key.');
+    } finally {
+      setCopyingKeyId(null);
+    }
+  };
+
   const baseUrl = runtimeConfig.apiBaseUrl;
-  const exampleKey = revealedKey || 'kn_test_YOUR_API_KEY';
+  const exampleKey = visibleRevealedKey || 'kn_test_YOUR_API_KEY';
   const examples: Record<typeof codeLang, string> = {
     cURL: `curl -X POST ${baseUrl}/messages \\\n  -H "Authorization: Bearer ${exampleKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"channel":"whatsapp","integrationId":"int_wa_...","to":"+27821234567","type":"text","content":{"text":"Your reservation has been confirmed."}}'`,
     JavaScript: `fetch("${baseUrl}/messages", {\n  method: "POST",\n  headers: { Authorization: "Bearer ${exampleKey}", "Content-Type": "application/json" },\n  body: JSON.stringify({ channel: "whatsapp", integrationId: "int_wa_...", to: "+27821234567", type: "text", content: { text: "Your reservation has been confirmed." } })\n});`,
@@ -113,28 +177,25 @@ export function ApiKeysView() {
         </div>
       )}
 
-      {revealedKey && (
+      {visibleRevealedKey && (
         <div className="p-5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-3">
           <div className="flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              <strong>Save this API key now.</strong> It is stored as an irreversible SHA-256 hash and cannot be retrieved again after you leave this view.
+              <strong>Copy this API key when you need it.</strong> Konnector validates it using a one-way hash and retains a protected encrypted copy for authorized workspace access.
+              {!revealedKeyCanBeRecovered && <span className="mt-1 block">Secure retrieval is not configured for this server, so copy it before leaving this view.</span>}
             </span>
           </div>
           <div className="flex items-center gap-2">
             <code className="flex-1 p-2.5 rounded-lg bg-white dark:bg-slate-950 border border-amber-200 dark:border-amber-800 font-mono text-xs break-all">
-              {revealedKey}
+              {visibleRevealedKey}
             </code>
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(revealedKey);
-                setCopiedKey(true);
-                setTimeout(() => setCopiedKey(false), 1800);
-              }}
+              onClick={() => void copyApiKey(visibleRevealedKey, revealedKeyId || undefined)}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-amber-600 text-white"
             >
-              {copiedKey ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey && copiedSavedKeyId === revealedKeyId ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copiedKey ? 'Copied' : 'Copy'}
             </button>
           </div>
@@ -219,7 +280,21 @@ export function ApiKeysView() {
                 bundle.apiKeys.map((k) => (
                   <tr key={k.id}>
                     <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">{k.name}</td>
-                    <td className="py-3 px-4 font-mono">{k.keyPrefix}••••</td>
+                    <td className="py-3 px-4 font-mono">
+                      <span className="inline-flex items-center gap-2">
+                        <span>{k.keyPrefix}••••</span>
+                        {canEdit && <button
+                            type="button"
+                            disabled={copyingKeyId === k.id || k.status !== 'active'}
+                            onClick={() => void copySavedApiKey(k.id, k.keyPrefix)}
+                            aria-label={`Copy API key ${k.name}`}
+                            title={k.status === 'active' ? 'Copy full API key' : 'Only active API keys can be copied'}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition hover:bg-lime-100 hover:text-emerald-800 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-lime-950/40 dark:hover:text-lime-300"
+                          >
+                            {copyingKeyId === k.id ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : copiedSavedKeyId === k.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          </button>}
+                      </span>
+                    </td>
                     <td className="py-3 px-4">{k.environment}</td>
                     <td className="py-3 px-4 font-mono text-[11px]">{k.scopes.length} scopes</td>
                     <td className="py-3 px-4">
@@ -259,6 +334,9 @@ export function ApiKeysView() {
             </tbody>
           </table>
         </div>
+        <p className="border-t border-slate-200 px-4 py-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          Keys created before secure retrieval was enabled cannot be reconstructed from their hashes. Rotate those keys once to make the replacement copyable; update any connected services that use the old key.
+        </p>
       </div>
 
       {/* Multi-language Quickstart Snippets */}

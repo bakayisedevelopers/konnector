@@ -1122,6 +1122,8 @@ app.post('/api/api-keys', async (req, res) => {
     return res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'API key details are invalid.' } });
   }
   const key = makeApiKey(environment);
+  const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  const encryptedKey = masterKey ? encryptCustomerToken(key.raw, masterKey) : null;
   const keyRef = db.doc(`workspaces/${workspaceId}/api_keys/${keyId}`);
   const credentialRef = db.doc(`workspaces/${workspaceId}/private_api_keys/${keyId}`);
   const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomUUID().replace(/-/g, '')}`);
@@ -1137,6 +1139,7 @@ app.post('/api/api-keys', async (req, res) => {
       });
       transaction.create(credentialRef, {
         id: keyId, keyId, workspaceId, name, keyHash: key.hash, scopes, status: 'active',
+        ...(encryptedKey ? { keyEncrypted: encryptedKey } : {}),
         ...(expiresAt ? { expiresAt } : {}), createdAt: timestamp, updatedAt: timestamp,
       });
       transaction.create(auditRef, {
@@ -1152,7 +1155,7 @@ app.post('/api/api-keys', async (req, res) => {
     throw error;
   }
   res.set('Cache-Control', 'no-store');
-  return res.status(201).json({ id: keyId, keyPrefix: key.prefix, fullKey: key.raw });
+  return res.status(201).json({ id: keyId, keyPrefix: key.prefix, fullKey: key.raw, keyRecoverable: Boolean(encryptedKey) });
 });
 
 app.post('/api/api-keys/:keyId/rotate', async (req, res) => {
@@ -1166,6 +1169,7 @@ app.post('/api/api-keys/:keyId/rotate', async (req, res) => {
   if (!current.exists || current.get('workspaceId') !== workspaceId || (credential.exists && credential.get('workspaceId') !== workspaceId)) return res.status(404).json({ error: { code: 'API_KEY_NOT_FOUND', message: 'API key not found.' } });
   const environment = current.get('environment') === 'production' ? 'production' : 'test';
   const key = makeApiKey(environment);
+  const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
   const timestamp = FieldValue.serverTimestamp();
   const auditRef = db.doc(`workspaces/${workspaceId}/audit_logs/${crypto.randomUUID().replace(/-/g, '')}`);
   await db.runTransaction(async (transaction) => {
@@ -1175,6 +1179,7 @@ app.post('/api/api-keys/:keyId/rotate', async (req, res) => {
     transaction.set(credentialRef, {
       id: req.params.keyId, keyId: req.params.keyId, workspaceId, name: String(currentInTransaction.get('name') || 'API key'),
       keyHash: key.hash, scopes: currentInTransaction.get('scopes') || [], status: 'active',
+      ...(masterKey ? { keyEncrypted: encryptCustomerToken(key.raw, masterKey) } : {}),
       ...(typeof currentInTransaction.get('expiresAt') === 'string' ? { expiresAt: currentInTransaction.get('expiresAt') } : {}),
       createdAt: credentialInTransaction.get('createdAt') || timestamp, updatedAt: timestamp,
     });
@@ -1185,7 +1190,55 @@ app.post('/api/api-keys/:keyId/rotate', async (req, res) => {
     });
   });
   res.set('Cache-Control', 'no-store');
-  return res.json({ id: req.params.keyId, keyPrefix: key.prefix, fullKey: key.raw });
+  return res.json({ id: req.params.keyId, keyPrefix: key.prefix, fullKey: key.raw, keyRecoverable: Boolean(masterKey) });
+});
+
+app.post('/api/api-keys/:keyId/reveal', async (req, res) => {
+  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : '';
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(req.params.keyId)) return res.status(400).json({ error: { code: 'INVALID_API_KEY_ID', message: 'API key ID is invalid.' } });
+
+  const keyRef = db.doc(`workspaces/${workspaceId}/api_keys/${req.params.keyId}`);
+  const credentialRef = db.doc(`workspaces/${workspaceId}/private_api_keys/${req.params.keyId}`);
+  const [keySnapshot, credentialSnapshot] = await Promise.all([keyRef.get(), credentialRef.get()]);
+  if (!keySnapshot.exists || !credentialSnapshot.exists || keySnapshot.get('workspaceId') !== workspaceId || credentialSnapshot.get('workspaceId') !== workspaceId) {
+    return res.status(404).json({ error: { code: 'API_KEY_NOT_FOUND', message: 'API key not found.' } });
+  }
+  if (keySnapshot.get('status') !== 'active' || credentialSnapshot.get('status') !== 'active') {
+    return res.status(409).json({ error: { code: 'API_KEY_NOT_ACTIVE', message: 'Only an active API key can be copied.' } });
+  }
+  const expiresAt = keySnapshot.get('expiresAt');
+  if (typeof expiresAt === 'string' && Number.isFinite(Date.parse(expiresAt)) && Date.parse(expiresAt) <= Date.now()) {
+    return res.status(409).json({ error: { code: 'API_KEY_EXPIRED', message: 'This API key has expired and cannot be copied.' } });
+  }
+  const encryptedKey = credentialSnapshot.get('keyEncrypted');
+  if (typeof encryptedKey !== 'string' || !encryptedKey) {
+    return res.status(409).json({ error: { code: 'API_KEY_NOT_RECOVERABLE', message: 'This key was created before secure key retrieval was enabled. Rotate it once to create a copyable replacement.' } });
+  }
+  const masterKey = await getRuntimeSecret('KONNECTOR_MASTER_KEY');
+  if (!masterKey) return res.status(503).json({ error: { code: 'API_KEY_ENCRYPTION_UNAVAILABLE', message: 'Secure API key retrieval is temporarily unavailable.' } });
+
+  let fullKey = '';
+  try { fullKey = decryptCustomerToken(encryptedKey, masterKey); }
+  catch { return res.status(503).json({ error: { code: 'API_KEY_SECRET_UNAVAILABLE', message: 'This API key could not be securely retrieved.' } }); }
+  const expectedHash = String(credentialSnapshot.get('keyHash') || '');
+  const actualHash = hashApiKey(fullKey);
+  const actualDigest = Buffer.from(actualHash, 'hex');
+  const expectedDigest = /^[a-f0-9]{64}$/i.test(expectedHash) ? Buffer.from(expectedHash, 'hex') : Buffer.alloc(0);
+  if (!fullKey.startsWith(String(keySnapshot.get('keyPrefix') || '')) || actualDigest.length !== expectedDigest.length || !crypto.timingSafeEqual(actualDigest, expectedDigest)) {
+    return res.status(503).json({ error: { code: 'API_KEY_SECRET_INVALID', message: 'This API key could not be securely retrieved.' } });
+  }
+
+  await db.collection(`workspaces/${workspaceId}/audit_logs`).add({
+    id: crypto.randomUUID().replace(/-/g, ''), workspaceId, actorUid: access.uid,
+    actorName: `Workspace user ${access.uid}`, action: 'api_key.revealed', resourceType: 'api_key',
+    resourceId: req.params.keyId, summary: `Retrieved API key "${String(keySnapshot.get('name') || 'API key').slice(0, 80)}"`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  res.set('Cache-Control', 'no-store, max-age=0');
+  res.set('Pragma', 'no-cache');
+  return res.json({ id: req.params.keyId, keyPrefix: String(keySnapshot.get('keyPrefix') || ''), fullKey });
 });
 
 app.delete('/api/api-keys/:keyId', async (req, res) => {
