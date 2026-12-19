@@ -28,6 +28,7 @@ import { useTheme } from '../../contexts/ThemeContext.tsx';
 import { db } from '../../lib/firebase.ts';
 import { canManageWorkspaceSettings } from '../../shared/constants.ts';
 import { BrandMark } from '../BrandMark.tsx';
+import { BakayiseAccountMenu } from '../BakayiseAccountMenu.tsx';
 import { ApiKeysView } from './ApiKeysView.tsx';
 import { AutomationsAndAiView } from './AutomationsAndAiView.tsx';
 import { BillingView } from './BillingView.tsx';
@@ -62,7 +63,7 @@ const NAV_ITEMS: { id: NavTabId; label: string; icon: React.ComponentType<{ clas
 ];
 
 export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => void }) {
-  const { user, isSuperAdmin, workspaces, activeWorkspace, activeRole, setActiveWorkspaceId, logout, verifiedInternalMetaWorkspaces } = useApp();
+  const { user, centralUser, isSuperAdmin, workspaces, activeWorkspace, activeRole, setActiveWorkspaceId, logout, verifiedInternalMetaWorkspaces } = useApp();
   const { theme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<NavTabId>(() => {
     if (typeof window === 'undefined') return 'overview';
@@ -296,6 +297,7 @@ export function DashboardShell({ onBackToLanding }: { onBackToLanding: () => voi
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <BakayiseAccountMenu user={user} centralUser={centralUser} subtitle={activeWorkspace?.name || 'Konnector'} />
             <button
               type="button"
               onClick={toggleTheme}

@@ -41,6 +41,8 @@ export interface PendingBrokerFlow {
   createdAt: number;
   migration?: boolean;
   productUid?: string;
+  switchAccount?: boolean;
+  returnTo?: string;
 }
 
 export interface ProductSignInExchange {
@@ -145,7 +147,9 @@ export function readPendingBrokerFlow(): PendingBrokerFlow | null {
       !['signin', 'signup'].includes(value.mode || '') ||
       typeof value.createdAt !== 'number' ||
       (value.migration !== undefined && typeof value.migration !== 'boolean') ||
-      (value.productUid !== undefined && typeof value.productUid !== 'string')
+      (value.productUid !== undefined && typeof value.productUid !== 'string') ||
+      (value.switchAccount !== undefined && typeof value.switchAccount !== 'boolean') ||
+      (value.returnTo !== undefined && (typeof value.returnTo !== 'string' || !value.returnTo.startsWith('/') || value.returnTo.startsWith('//')))
     ) return null;
     return value as PendingBrokerFlow;
   } catch {
@@ -161,28 +165,31 @@ export function clearPendingBrokerFlow(): void {
   }
 }
 
-function startCentralAccountUrl(state: string, intent: PendingBrokerFlow['mode'], migration: boolean): URL {
+function startCentralAccountUrl(state: string, intent: PendingBrokerFlow['mode'], migration: boolean, switchAccount = false): URL {
   const url = new URL(CENTRAL_ACCOUNT_URL);
   url.searchParams.set('product', BAKAYISE_PRODUCT_ID);
   url.searchParams.set('state', state);
   url.searchParams.set('origin', window.location.origin);
   url.searchParams.set('intent', intent);
   if (migration) url.searchParams.set('migration', '1');
+  if (switchAccount) url.searchParams.set('switchAccount', '1');
   return url;
 }
 
 export function beginBakayiseProductSignIn(
   intent: PendingBrokerFlow['mode'] = 'signin',
-  options: { migration?: boolean } = {},
+  options: { migration?: boolean; switchAccount?: boolean } = {},
 ): void {
   getCentralFunctions();
   const state = createState();
   const migration = options.migration === true;
+  const switchAccount = options.switchAccount === true && !migration;
   const productUid = migration ? productAuth.currentUser?.uid : undefined;
   if (migration && !productUid) throw new Error('Sign in to your existing Konnector account before starting its migration.');
   window.sessionStorage.removeItem(CENTRAL_HANDOFF_SUPPRESSED_KEY);
-  savePendingFlow({ state, mode: intent, createdAt: Date.now(), migration, ...(productUid ? { productUid } : {}) });
-  window.location.assign(startCentralAccountUrl(state, intent, migration).toString());
+  const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  savePendingFlow({ state, mode: intent, createdAt: Date.now(), migration, switchAccount, ...(switchAccount ? { returnTo } : {}), ...(productUid ? { productUid } : {}) });
+  window.location.assign(startCentralAccountUrl(state, intent, migration, switchAccount).toString());
 }
 
 export async function beginBakayiseHandoffFromCurrentCentralSession(): Promise<boolean> {
@@ -581,8 +588,9 @@ export function removeBrokerCallbackParameters(): void {
   window.history.replaceState(window.history.state, '', `${cleanUrl.pathname}`);
 }
 
-export function returnToProductHome(): void {
-  window.history.replaceState(window.history.state, '', '/');
+export function returnToProductHome(path = '/'): void {
+  const safePath = path.startsWith('/') && !path.startsWith('//') ? path : '/';
+  window.history.replaceState(window.history.state, '', safePath);
 }
 
 export function brokerStateIsUsable(flow: PendingBrokerFlow): boolean {

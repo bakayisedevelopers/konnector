@@ -52,6 +52,7 @@ export interface WorkspaceDataBundle {
 interface AppContextValue {
   authReady: boolean;
   user: User | null;
+  centralUser: User | null;
   isSuperAdmin: boolean;
   workspaces: Workspace[];
   workspaceLinkRequestId: string | null;
@@ -197,7 +198,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const previousUid = { current: auth.currentUser?.uid || null };
     const unsub = onIdTokenChanged(auth, async (nextUser) => {
+      const nextUid = nextUser?.uid || null;
+      if (previousUid.current !== nextUid) {
+        setWorkspaces([]);
+        setVerifiedInternalMetaWorkspaces([]);
+        setRolesByWorkspace({});
+        setBundle(EMPTY_BUNDLE);
+        setLoadingBundle(false);
+        setActiveWorkspaceIdState(null);
+        if (typeof window !== 'undefined') window.localStorage.removeItem('konnector_active_ws');
+      }
+      previousUid.current = nextUid;
       setUser(nextUser);
       if (nextUser) {
         const tokenResult = await nextUser.getIdTokenResult().catch(() => null);
@@ -305,6 +318,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       value={{
         authReady,
         user,
+        centralUser,
         isSuperAdmin,
         workspaces,
         workspaceLinkRequestId,

@@ -49,7 +49,7 @@ function AppRouter() {
   if (pathname === BAKAYISE_CALLBACK_PATH) {
     return (
       <BakayiseCallbackView
-        onComplete={() => { returnToProductHome(); setView('console'); }}
+        onComplete={(returnTo) => { returnToProductHome(returnTo || '/'); setView('console'); }}
         onNeedsExistingAccountLink={() => { returnToProductHome(); setView('auth-signin'); }}
         onBack={() => { returnToProductHome(); setView('auth-signin'); }}
       />

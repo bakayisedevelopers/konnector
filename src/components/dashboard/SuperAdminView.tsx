@@ -29,6 +29,7 @@ import type { PlatformConfig, ProviderPricing, Workspace } from '../../shared/ty
 import { MetaTestDiagnostics } from './MetaTestDiagnostics.tsx';
 import { MetaReviewWorkspaceAccess } from './MetaReviewWorkspaceAccess.tsx';
 import { MetaEmbeddedSignupAdmin } from './MetaEmbeddedSignupAdmin.tsx';
+import { BakayiseAccountMenu } from '../BakayiseAccountMenu.tsx';
 
 interface AdminServerOverview {
   platformConfig: PlatformConfig;
@@ -119,7 +120,7 @@ function StatusPill({ status }: { status: string }) {
 }
 
 export function SuperAdminView() {
-  const { isSuperAdmin, apiFetch, user, logout } = useApp();
+  const { isSuperAdmin, apiFetch, user, centralUser, logout } = useApp();
   const [serverData, setServerData] = useState<AdminServerOverview | null>(null);
   const [fsWorkspaces, setFsWorkspaces] = useState<Workspace[]>([]);
   const [pricing, setPricing] = useState<ProviderPricing[]>([]);
@@ -308,6 +309,7 @@ export function SuperAdminView() {
               </div>
               <div className="hidden text-xs text-slate-500 dark:text-slate-400 lg:block"><span>Platform</span><span className="mx-2 text-slate-300 dark:text-slate-700">/</span><span className="font-semibold text-slate-800 dark:text-slate-200">Administration</span></div>
               <div className="ml-auto flex items-center gap-2.5">
+                <BakayiseAccountMenu user={user} centralUser={centralUser} subtitle="Konnector admin" />
                 <span className="hidden h-9 w-9 place-items-center rounded-full bg-lime-100 text-sm font-bold text-emerald-900 dark:bg-lime-300/15 dark:text-lime-200 sm:grid">{adminInitial}</span>
                 <div className="hidden max-w-[190px] sm:block">
                   <p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">{adminName}</p>

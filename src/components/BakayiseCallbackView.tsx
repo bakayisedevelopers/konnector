@@ -24,7 +24,7 @@ import {
 import { BrandMark } from './BrandMark.tsx';
 
 interface BakayiseCallbackViewProps {
-  onComplete: () => void;
+  onComplete: (returnTo?: string) => void;
   onNeedsExistingAccountLink: () => void;
   onBack: () => void;
 }
@@ -84,7 +84,7 @@ export function BakayiseCallbackView({ onComplete, onNeedsExistingAccountLink, o
         if (flow.migration && (!existingProductUser || existingProductUser.uid !== flow.productUid)) {
           throw new Error('The existing Konnector account changed during migration. Sign back into that account and retry.');
         }
-        const existingProductIdToken = existingProductUser ? await existingProductUser.getIdToken(true) : '';
+        const existingProductIdToken = existingProductUser && !flow.switchAccount ? await existingProductUser.getIdToken(true) : '';
         const exchange = await exchangeBakayiseProductSignInCode(code, existingProductIdToken);
         const centralAuth = getBakayiseCentralAuth();
         if (!centralAuth) throw new Error('Bakayise account access is not configured for this Konnector build.');
@@ -111,7 +111,7 @@ export function BakayiseCallbackView({ onComplete, onNeedsExistingAccountLink, o
           || typeof exchange.productUid !== 'string' || !exchange.productUid) {
           throw new Error('The shared account handoff did not return both verified Firebase sessions. Start again or contact support.');
         }
-        if (existingProductUser && exchange.productUid !== existingProductUser.uid) {
+        if (existingProductUser && !flow.switchAccount && exchange.productUid !== existingProductUser.uid) {
           throw new Error('The returned account did not match your original Konnector user ID. Your existing account remains unchanged.');
         }
         if (flow.migration && exchange.productUid !== flow.productUid) {
@@ -159,7 +159,7 @@ export function BakayiseCallbackView({ onComplete, onNeedsExistingAccountLink, o
 
         clearPendingBrokerFlow();
         setStatus('complete');
-        onComplete();
+        onComplete(flow.switchAccount ? flow.returnTo : undefined);
       } catch (caught) {
         clearPendingBrokerFlow();
         const message = caught instanceof Error ? caught.message : '';
