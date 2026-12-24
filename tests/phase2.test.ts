@@ -5,10 +5,11 @@ import { metaGraphRequest, normalizeMetaTemplate, validateTemplateDraft } from '
 import { planTemplateReconciliation } from '../functions/src/templateReconciliation.js';
 import { extractMetaChanges } from '../functions/src/metaHostedSignup.js';
 import { MAX_WHATSAPP_MEDIA_BYTES, messageTypeForMime, metaMediaPayload, validateWhatsAppMedia } from '../functions/src/metaMedia.js';
-import { createSignupState, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, hashSignupState, hasRequiredEmbeddedSignupScopes, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers } from '../functions/src/metaJsSignup.js';
+import { canStartCoexistenceSync, createSignupState, embeddedSignupEventMatchesMethod, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, hashSignupState, hasRequiredEmbeddedSignupScopes, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, isMetaCoexistencePhoneReady, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers } from '../functions/src/metaJsSignup.js';
 import { hasCurrentWhatsAppConsent } from '../functions/src/consent.js';
 import { extractGrantedPermissions, maskE164, normalizeE164, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from '../functions/src/metaInternalTest.js';
 import { createMetaEmbeddedSignupLoginOptions } from '../src/lib/metaEmbeddedSignupLaunch.ts';
+import { routedMessagesFromMetaChange } from '../functions/src/metaMessageRouting.js';
 
 class MemoryFirestore {
   readonly records = new Map<string, Record<string, unknown>>();
@@ -37,6 +38,9 @@ describe('Phase 2 Meta/API helpers', () => {
       response_type: 'code',
       override_default_response_type: true,
       extras: { setup: {}, version: 'v4', sessionInfoVersion: '3' },
+    });
+    expect(createMetaEmbeddedSignupLoginOptions('3153347924997522', 'whatsapp_business_app_coexistence').extras).toEqual({
+      setup: {}, version: 'v4', sessionInfoVersion: '3', featureType: 'whatsapp_business_app_onboarding',
     });
     expect(() => createMetaEmbeddedSignupLoginOptions('not-a-config')).toThrow();
   });
@@ -184,7 +188,16 @@ describe('Phase 2 Meta/API helpers', () => {
     expect(hasRequiredEmbeddedSignupScopes(['whatsapp_business_messaging'])).toBe(false);
     expect(parseEmbeddedSignupMessage('https://www.facebook.com', JSON.stringify({ type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH', data: { waba_id: '123', phone_number_id: '456' } }))).toMatchObject({ kind: 'finished', account: { wabaId: '123', phoneNumberId: '456' } });
     expect(parseEmbeddedSignupMessage('https://evilfacebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH', data: { waba_id: '123' } })).toBeNull();
-    expect(parseEmbeddedSignupMessage('https://www.facebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING', data: { waba_id: '123' } })).toMatchObject({ kind: 'unsupported' });
+    expect(parseEmbeddedSignupMessage('https://www.facebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'CANCEL' })).toEqual({ kind: 'cancelled' });
+    expect(parseEmbeddedSignupMessage('https://www.facebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'ERROR', data: { error_message: 'Eligibility restriction' } })).toEqual({ kind: 'error', message: 'Eligibility restriction' });
+    expect(parseEmbeddedSignupMessage('https://www.facebook.com', { type: 'WA_EMBEDDED_SIGNUP', event: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING', data: { waba_id: '123' } })).toMatchObject({ kind: 'finished', event: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING', account: { wabaId: '123' } });
+    expect(embeddedSignupEventMatchesMethod('FINISH', 'standard_cloud_api')).toBe(true);
+    expect(embeddedSignupEventMatchesMethod('FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING', 'whatsapp_business_app_coexistence')).toBe(true);
+    expect(embeddedSignupEventMatchesMethod('FINISH', 'whatsapp_business_app_coexistence')).toBe(false);
+    expect(isMetaCoexistencePhoneReady({ is_on_biz_app: true, platform_type: 'CLOUD_API' })).toBe(true);
+    expect(isMetaCoexistencePhoneReady({ is_on_biz_app: false, platform_type: 'CLOUD_API' })).toBe(false);
+    expect(canStartCoexistenceSync('not_requested')).toBe(true);
+    expect(canStartCoexistenceSync('requested')).toBe(false);
     expect(validateRegistrationPin('123456')).toBe('123456');
     expect(() => validateRegistrationPin('12345')).toThrow();
     let requested = '';
@@ -196,6 +209,20 @@ describe('Phase 2 Meta/API helpers', () => {
     expect(exchange.accessToken).toBe('synthetic-customer-access-token');
     expect(new URL(requested).searchParams.get('client_secret')).toBe('synthetic-app-secret');
     expect(new URL(requested).searchParams.get('redirect_uri')).toBeNull();
+  });
+
+  it('keeps Cloud API, Business App echoes, and opted-in history origins and directions distinct', () => {
+    const inbound = routedMessagesFromMetaChange('messages', { messages: [{ id: 'wamid-in', from: '27820001111', timestamp: '1760000000', type: 'text', text: { body: 'Hello' } }] });
+    expect(inbound[0]).toMatchObject({ direction: 'inbound', origin: 'cloud_api', billable: true, contactPhone: '27820001111' });
+    const echo = routedMessagesFromMetaChange('smb_message_echoes', { message_echoes: [{ id: 'wamid-mobile', to: '27820002222', timestamp: '1760000001', type: 'text', text: { body: 'Sent from app' } }] });
+    expect(echo[0]).toMatchObject({ direction: 'outbound', origin: 'whatsapp_business_app', billable: false, contactPhone: '27820002222' });
+    const history = routedMessagesFromMetaChange('history', { history: [{ threads: [{ id: '27820002222', context: { username: 'Jabu', user_id: 'bsuid-1' }, messages: [
+      { id: 'hist-in', from: '27820002222', timestamp: '1760000002', type: 'text', text: { body: 'Received' } },
+      { id: 'hist-out', from: '27820009999', timestamp: '1760000003', type: 'text', text: { body: 'Sent' } },
+    ] }] }] }, '+27820009999');
+    expect(history.map((item) => [item.direction, item.origin, item.billable])).toEqual([
+      ['inbound', 'whatsapp_business_app_history', false], ['outbound', 'whatsapp_business_app_history', false],
+    ]);
   });
 
   it('validates token application, exact WhatsApp scopes, and both token expiry clocks', () => {

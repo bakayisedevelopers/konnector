@@ -34,11 +34,11 @@ import { metaGraphRequest, normalizeMetaTemplate, sanitizeTemplateProviderText, 
 import { billingAccountWorkspaceCollectionPath, isSuccessfulPaystackCharge, monthWindowInSouthAfrica, PAYG_MESSAGE_RATES_CENTS, paystackRequest, PaystackRequestError, previousMonthWindowInSouthAfrica, summarizeBillableMessages, summarizeOutstandingInvoices, timestampMillis } from './paygBilling.js';
 import { planTemplateReconciliation, type ExistingTemplateRecord, type ProviderTemplateIdentity } from './templateReconciliation.js';
 import { messageTypeForMime, validateWhatsAppMedia } from './metaMedia.js';
-import { createSignupState, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, graphVersionOrDefault, hashSignupState, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, normalizeEmbeddedSignupMode, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers } from './metaJsSignup.js';
+import { canStartCoexistenceSync, createSignupState, embeddedSignupEventMatchesMethod, embeddedSignupGraphVersion, exchangeEmbeddedSignupCode, graphVersionOrDefault, hashSignupState, isActiveMetaPhoneBindingFor, isEmbeddedSignupTestWorkspace, isMetaCoexistencePhoneReady, metaPhoneBindingConflicts, metaPhoneRegistrationAction, metaWabaBindingConflicts, normalizeEmbeddedSignupMode, parseEmbeddedSignupMessage, shouldPreserveExistingEmbeddedIntegration, signupStateIsUsable, uniqueMetaAssetWorkspace, validateEmbeddedSignupTokenInfo, validateRegistrationPin, validateSignupIdentifiers, type EmbeddedSignupConnectionMethod } from './metaJsSignup.js';
 import { hasCurrentWhatsAppConsent } from './consent.js';
 import { extractGrantedPermissions, INTERNAL_META_TEST_CONFIG_PATH, INTERNAL_META_TEST_INTEGRATION_ID, internalMetaConfigMatchesDocuments, internalMetaTestDocumentPaths, isCanonicalInternalMetaTestAsset, maskE164, normalizeE164, resolveInternalMetaWebhookTarget, resolveVerifiedInternalMetaBinding, sanitizeMetaError, validateInternalMetaAssetMembership, validateInternalMetaTestInput } from './metaInternalTest.js';
 import { CANONICAL_META_REVIEW_WORKSPACE_ID, isCanonicalMetaReviewWorkspace, isEligibleExistingAuthUser, isMetaReviewMemberRole, metaReviewMembershipAuditAction, parseMetaReviewMemberIdentifier } from './metaReviewMembership.js';
-import { encodeMetaWebhookTaskBody, findMetaContactByPhone, findMetaConversation, isCustomerServiceWindowActive, META_WEBHOOK_TASK_QUEUE_NAME, metaPhoneLookupVariants, metaWebhookCorrelationId, nextCustomerServiceWindow, normalizeMetaPhone, parseMetaMessageTimestamp, timestampToMillis } from './metaMessageRouting.js';
+import { encodeMetaWebhookTaskBody, findMetaContactByPhone, findMetaConversation, isCustomerServiceWindowActive, META_WEBHOOK_TASK_QUEUE_NAME, metaPhoneLookupVariants, metaWebhookCorrelationId, nextCustomerServiceWindow, normalizeMetaPhone, parseMetaMessageTimestamp, routedMessagesFromMetaChange, timestampToMillis } from './metaMessageRouting.js';
 import { isConfiguredWhatsAppReplyRule, matchesWhatsAppReplyRule, whatsappAutomationRunId } from './whatsappAutomation.js';
 export { syncBakayiseIdentityClaims } from './bakayiseIdentity.js';
 
@@ -97,7 +97,10 @@ async function getRuntimeSecret(secretName: string): Promise<string> {
 }
 
 const app = express();
-app.use(express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf); } }));
+// Meta history sync can send a large, user-authorized batch. Keep the ingress
+// bounded, then move oversized individual changes to private Cloud Storage
+// before placing a small reference on Cloud Tasks.
+app.use(express.json({ limit: '20mb', verify: (req, _res, buf) => { (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf); } }));
 
 // Neutral Meta-hosted redirect landing page. OAuth parameters are intentionally ignored.
 registerHostedMetaLanding(app);
@@ -259,6 +262,7 @@ app.get('/api/admin/meta/embedded-signup/diagnostics', async (req, res) => {
     sessions: sessionsSnapshot.docs.map((snapshot) => ({
       status: String(snapshot.get('status') || 'unknown'), workspaceId: String(snapshot.get('workspaceId') || ''),
       userUid: String(snapshot.get('userUid') || ''), stage: String(snapshot.get('stage') || ''),
+      connectionMethod: snapshot.get('connectionMethod') === 'whatsapp_business_app_coexistence' ? 'whatsapp_business_app_coexistence' : 'standard_cloud_api',
       errorCategory: typeof snapshot.get('errorCategory') === 'string' ? snapshot.get('errorCategory') : null,
       httpStatus: typeof snapshot.get('lastHttpStatus') === 'number' ? snapshot.get('lastHttpStatus') : null,
       metaCode: typeof snapshot.get('lastMetaCode') === 'number' ? snapshot.get('lastMetaCode') : null,
@@ -269,6 +273,10 @@ app.get('/api/admin/meta/embedded-signup/diagnostics', async (req, res) => {
     connections: connectionsSnapshot.docs.map((snapshot) => ({
       integrationId: snapshot.id, workspaceId: snapshot.ref.parent.parent?.id || '',
       status: String(snapshot.get('status') || 'unknown'), healthStatus: String(snapshot.get('healthStatus') || 'unknown'),
+      connectionMethod: String(snapshot.get('connectionMethod') || 'standard_cloud_api'),
+      coexistenceStatus: String(snapshot.get('coexistenceStatus') || 'not_applicable'),
+      coexistenceContactsSyncStatus: String(snapshot.get('coexistenceContactsSyncStatus') || 'not_requested'),
+      coexistenceHistorySyncStatus: String(snapshot.get('coexistenceHistorySyncStatus') || 'not_requested'),
       credentialStatus: String(snapshot.get('credentialStatus') || 'unknown'), webhookSubscriptionStatus: String(snapshot.get('webhookSubscriptionStatus') || 'unknown'),
       templateSyncStatus: String(snapshot.get('templateSyncStatus') || 'unknown'),
       credentialsExpireAt: snapshot.get('credentialsExpiresAt')?.toDate?.()?.toISOString?.() || null,
@@ -3398,7 +3406,7 @@ async function embeddedSignupSessionIsAuthorized(session: FirebaseFirestore.Docu
 }
 
 async function getSignupPhoneStatus(graphVersion: string, phoneNumberId: string, token: string): Promise<Record<string, unknown>> {
-  const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(phoneNumberId)}?fields=id,status,code_verification_status,platform_type,display_phone_number,verified_name,quality_rating`;
+  const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(phoneNumberId)}?fields=id,status,code_verification_status,platform_type,is_on_biz_app,display_phone_number,verified_name,quality_rating`;
   return metaGraphRequest<Record<string, unknown>>(url, token);
 }
 
@@ -3412,10 +3420,10 @@ function embeddedErrorCategory(error: unknown): { code: string; message: string 
 }
 
 async function readMetaEmbeddedWebhookReadiness(appId: string, graphVersion: string): Promise<{
-  ready: boolean; status: string; callbackMatches: boolean; requiredFields: Record<string, boolean>;
+  ready: boolean; coexistenceReady: boolean; status: string; callbackMatches: boolean; requiredFields: Record<string, boolean>; coexistenceFields: Record<string, boolean>;
 }> {
   const appSecret = await getRuntimeSecret('META_APP_SECRET');
-  if (!appSecret || !/^\d{5,32}$/.test(appId)) return { ready: false, status: 'credentials_unavailable', callbackMatches: false, requiredFields: {} };
+  if (!appSecret || !/^\d{5,32}$/.test(appId)) return { ready: false, coexistenceReady: false, status: 'credentials_unavailable', callbackMatches: false, requiredFields: {}, coexistenceFields: {} };
   const subscriptions = await metaGraphRequest<{ data?: Array<Record<string, unknown>> }>(
     `https://graph.facebook.com/${graphVersion}/${appId}/subscriptions`, `${appId}|${appSecret}`,
   );
@@ -3425,8 +3433,10 @@ async function readMetaEmbeddedWebhookReadiness(appId: string, graphVersion: str
   const callbackUrl = typeof wa?.callback_url === 'string' ? wa.callback_url : '';
   const callbackMatches = callbackUrl === 'https://bakayise-konnector.web.app/api/webhooks/meta';
   const requiredFields = Object.fromEntries(['messages', 'message_template_status_update', 'account_update'].map((field) => [field, fieldNames.includes(field)]));
+  const coexistenceFields = Object.fromEntries(['history', 'smb_app_state_sync', 'smb_message_echoes'].map((field) => [field, fieldNames.includes(field)]));
   const ready = Boolean(wa) && callbackMatches && Object.values(requiredFields).every(Boolean);
-  return { ready, status: !wa ? 'whatsapp_subscription_missing' : ready ? 'ready' : 'whatsapp_configuration_incomplete', callbackMatches, requiredFields };
+  const coexistenceReady = ready && Object.values(coexistenceFields).every(Boolean);
+  return { ready, coexistenceReady, status: !wa ? 'whatsapp_subscription_missing' : ready ? coexistenceReady ? 'ready' : 'coexistence_fields_missing' : 'whatsapp_configuration_incomplete', callbackMatches, requiredFields, coexistenceFields };
 }
 
 async function finishEmbeddedSignup(
@@ -3438,6 +3448,8 @@ async function finishEmbeddedSignup(
 ): Promise<{ status: string; integrationId?: string; action?: string; phoneNumberId?: string; message: string }> {
   const workspaceId = String(session.workspaceId || '');
   const wabaId = String(session.wabaId || '');
+  const connectionMethod: EmbeddedSignupConnectionMethod = session.connectionMethod === 'whatsapp_business_app_coexistence'
+    ? 'whatsapp_business_app_coexistence' : 'standard_cloud_api';
   const appId = META_APP_ID;
   const graphVersion = embeddedSignupGraphVersion(session.graphApiVersion || process.env.META_JS_ES_GRAPH_API_VERSION);
   const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
@@ -3454,10 +3466,14 @@ async function finishEmbeddedSignup(
     throw Object.assign(new Error('Internal signup access was revoked or workspace eligibility changed.'), { code: 'SESSION_ACCESS_REVOKED', stage: 'authorization' });
   }
 
-  await sessionRef.update({ status: 'registering_number', stage: 'number_registration', selectedPhoneNumberId: phoneNumberId, updatedAt: FieldValue.serverTimestamp() });
+  await sessionRef.update({ status: connectionMethod === 'whatsapp_business_app_coexistence' ? 'processing' : 'registering_number', stage: connectionMethod === 'whatsapp_business_app_coexistence' ? 'coexistence_validation' : 'number_registration', selectedPhoneNumberId: phoneNumberId, updatedAt: FieldValue.serverTimestamp() });
   const phoneState = await getSignupPhoneStatus(graphVersion, phoneNumberId, accessToken);
   if (phoneState.id !== phoneNumberId) throw Object.assign(new Error('Meta did not return the selected phone number.'), { metaCode: 'PHONE_ID_MISMATCH', stage: 'asset_validation' });
-  const phoneAction = metaPhoneRegistrationAction(phoneState, Boolean(session.registrationRequestedAt));
+  if (connectionMethod === 'whatsapp_business_app_coexistence' && !isMetaCoexistencePhoneReady(phoneState)) {
+    await sessionRef.update({ status: 'action_required', stage: 'coexistence_validation', action: 'coexistence_validation_required', errorCategory: 'COEXISTENCE_PHONE_NOT_CONFIRMED', updatedAt: FieldValue.serverTimestamp() });
+    return { status: 'action_required', action: 'coexistence_validation_required', message: 'Meta has not confirmed that this number is active in both the WhatsApp Business app and Cloud API. Konnector will not register, migrate, or disconnect the number.', phoneNumberId };
+  }
+  const phoneAction = connectionMethod === 'standard_cloud_api' ? metaPhoneRegistrationAction(phoneState, Boolean(session.registrationRequestedAt)) : 'ready';
   if (phoneAction !== 'ready') {
     if (phoneAction === 'register_number' || phoneAction === 'registration_pending') {
       const pending = phoneAction === 'registration_pending';
@@ -3472,7 +3488,7 @@ async function finishEmbeddedSignup(
   }
   const verifiedPhone = phoneState;
   const appWebhook = await readMetaEmbeddedWebhookReadiness(appId, graphVersion);
-  if (!appWebhook.ready) throw Object.assign(new Error('The Konnector Meta app webhook callback or required WhatsApp fields are not configured.'), { code: 'APP_WEBHOOK_CONFIGURATION_INCOMPLETE', stage: 'app_webhook_configuration' });
+  if (!appWebhook.ready || (connectionMethod === 'whatsapp_business_app_coexistence' && !appWebhook.coexistenceReady)) throw Object.assign(new Error('The Konnector Meta app webhook callback or required WhatsApp fields are not configured.'), { code: 'APP_WEBHOOK_CONFIGURATION_INCOMPLETE', stage: 'app_webhook_configuration' });
 
   const integrationId = `meta_${crypto.createHash('sha256').update(`${wabaId}:${phoneNumberId}`).digest('hex').slice(0, 32)}`;
   const integrationRef = db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`);
@@ -3513,8 +3529,9 @@ async function finishEmbeddedSignup(
     }
     if (!preserveExistingConnection) transaction.set(integrationRef, {
       id: integrationId, workspaceId, provider: 'whatsapp', label: String(phone.verified_name || phone.display_phone_number || `WhatsApp ${phoneNumberId}`).slice(0, 120),
-      onboardingMethod: 'embedded_signup', mode: 'test', status: 'configuring_webhooks', wabaId, phoneNumberId,
+      onboardingMethod: 'embedded_signup', connectionMethod, mode: 'test', status: 'configuring_webhooks', wabaId, phoneNumberId,
       displayPhoneNumber: String(phone.display_phone_number || ''), metaAppId: appId, graphApiVersion: graphVersion,
+      ...(connectionMethod === 'whatsapp_business_app_coexistence' ? { coexistenceStatus: 'validating', coexistenceContactsSyncStatus: 'not_requested', coexistenceHistorySyncStatus: 'not_requested' } : {}),
       hasStoredCredentials: false, healthStatus: 'pending', internalTestAccount: true, assetValidationStatus: 'verified',
       createdBy: user.uid, updatedAt: now,
     }, { merge: true });
@@ -3570,15 +3587,20 @@ async function finishEmbeddedSignup(
     if (!phoneReservationStillOwned || !wabaAvailable) throw Object.assign(new Error('Meta asset reservation changed while setup was running.'), { code: 'META_ASSET_RESERVATION_LOST', stage: 'asset_validation' });
     transaction.set(privateRef, {
       provider: 'whatsapp', internalTestAccount: true, usesPlatformTestCredential: false, allowedTestRecipients: allowedRecipients,
-      wabaId, ownerBusinessId: String(session.businessId || ''), phoneNumberId,
+      wabaId, phoneNumberId,
       customerBusinessTokenEncrypted: encryptedToken, tokenEncryptionVersion: 'v1',
       credentialsExpiresAt: session.tokenExpiresAt || null,
       phoneNumberMetadata: verifiedPhone, createdAt: existingIntegration.exists ? existingIntegration.get('createdAt') || timestamp : timestamp, updatedAt: timestamp,
     }, { merge: true });
     transaction.set(integrationRef, {
       id: integrationId, workspaceId, provider: 'whatsapp', label: String(verifiedPhone.verified_name || verifiedPhone.display_phone_number || `WhatsApp ${phoneNumberId}`).slice(0, 120),
-      onboardingMethod: 'embedded_signup', mode: 'test', status: 'connected', wabaId, phoneNumberId,
+      onboardingMethod: 'embedded_signup', connectionMethod, mode: 'test', status: 'connected', wabaId, phoneNumberId,
       displayPhoneNumber: String(verifiedPhone.display_phone_number || ''), metaAppId: appId, graphApiVersion: graphVersion,
+      ...(connectionMethod === 'whatsapp_business_app_coexistence' ? {
+        coexistenceStatus: 'active',
+        coexistenceContactsSyncStatus: existingIntegration.get('coexistenceContactsSyncStatus') || 'not_requested',
+        coexistenceHistorySyncStatus: existingIntegration.get('coexistenceHistorySyncStatus') || 'not_requested',
+      } : {}),
       hasStoredCredentials: true, healthStatus: 'healthy', internalTestAccount: true,
       assetValidationStatus: 'verified', credentialStatus: 'valid', credentialsExpiresAt: session.tokenExpiresAt || null,
       webhookSubscriptionStatus: 'verified', templateSyncStatus: 'succeeded', templateCount: providerTemplates.length,
@@ -3593,9 +3615,11 @@ async function finishEmbeddedSignup(
   await db.collection(`workspaces/${workspaceId}/audit_logs`).add({
     workspaceId, actorUid: user.uid, actorName: String(user.name || user.email || 'Workspace administrator').slice(0, 120),
     action: 'integration.embedded_signup.connected', resourceType: 'integration', resourceId: integrationId,
-    summary: `Connected WhatsApp Cloud API to ${String(workspace.get('name') || workspaceId).slice(0, 100)} using internal Meta test mode.`, createdAt: FieldValue.serverTimestamp(),
+    summary: `Connected WhatsApp ${connectionMethod === 'whatsapp_business_app_coexistence' ? 'Business App coexistence' : 'Cloud API'} to ${String(workspace.get('name') || workspaceId).slice(0, 100)} using internal Meta test mode.`, createdAt: FieldValue.serverTimestamp(),
   });
-  return { status: 'connected', integrationId, message: 'WhatsApp was connected and validated for this internal test workspace.' };
+  return { status: 'connected', integrationId, message: connectionMethod === 'whatsapp_business_app_coexistence'
+    ? 'WhatsApp Business App and Konnector are connected. The mobile app remains available; optional contact and history synchronization can be requested below.'
+    : 'WhatsApp was connected and validated for this internal test workspace.' };
 }
 
 async function finishEmbeddedSignupResponse(res: Response, stateHash: string, session: FirebaseFirestore.DocumentData, user: DecodedIdToken, phoneNumberId: string) {
@@ -3665,6 +3689,7 @@ app.get('/api/meta/embedded-signup/sessions/current', async (req, res) => {
   if (!masterKey || typeof encryptedState !== 'string') return res.status(409).json({ error: { code: 'SIGNUP_SESSION_STATE_UNAVAILABLE', message: 'This signup session cannot be resumed. Start a new one.' } });
   return res.json({ data: {
     state: decryptCustomerToken(encryptedState, masterKey), status: String(data.status), stage: String(data.stage || ''), action: typeof data.action === 'string' ? data.action : null,
+    connectionMethod: data.connectionMethod === 'whatsapp_business_app_coexistence' ? 'whatsapp_business_app_coexistence' : 'standard_cloud_api',
     phones: Array.isArray(data.phoneOptions) ? data.phoneOptions.map((phone: Record<string, unknown>) => ({ id: phone.id, displayPhoneNumber: phone.displayPhoneNumber, verifiedName: phone.verifiedName, qualityRating: phone.qualityRating })) : [],
     selectedPhoneNumberId: typeof data.selectedPhoneNumberId === 'string' ? data.selectedPhoneNumberId : '',
     appId: META_APP_ID, configId: process.env.META_EMBEDDED_SIGNUP_V4_CONFIG_ID || '',
@@ -3674,6 +3699,10 @@ app.get('/api/meta/embedded-signup/sessions/current', async (req, res) => {
 
 app.post('/api/meta/embedded-signup/sessions', async (req, res) => {
   const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : '';
+  const connectionMethod = req.body?.connectionMethod === 'whatsapp_business_app_coexistence'
+    ? 'whatsapp_business_app_coexistence' : req.body?.connectionMethod === undefined || req.body?.connectionMethod === 'standard_cloud_api'
+      ? 'standard_cloud_api' : null;
+  if (!connectionMethod) return res.status(400).json({ error: { code: 'INVALID_CONNECTION_METHOD', message: 'Choose standard Cloud API or WhatsApp Business App coexistence.' } });
   const access = await requireWorkspaceDeveloper(req, res, workspaceId);
   if (!access) return;
   const modeSnapshot = await db.doc('platform_config/global').get();
@@ -3692,13 +3721,23 @@ app.post('/api/meta/embedded-signup/sessions', async (req, res) => {
   if (/^[a-f0-9]{64}$/.test(pointedHash)) {
     const pointedSession = await db.doc(`meta_js_signup_sessions/${pointedHash}`).get();
     const pointedData = pointedSession.data() || {};
-    const expiresAt = pointedData.expiresAt?.toMillis?.() || 0;
+    const expiresAt = activeReservationExpiresAt(pointedData.expiresAt);
     if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && pointedData.status === 'processing') {
       return res.status(409).json({ error: { code: 'SIGNUP_SESSION_IN_PROGRESS', message: 'This signup is already being processed. Return to Workspace Settings shortly and resume it there.' } });
     }
-    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && ['awaiting_authorization', 'awaiting_phone_selection', 'action_required', 'registering_number', 'configuring_webhooks'].includes(String(pointedData.status))) {
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && pointedData.status === 'awaiting_authorization' && pointedData.connectionMethod === connectionMethod) {
       const stored = await embeddedSignupSessionCredentialRef(pointedHash).get();
-      if (typeof stored.get('signupStateEncrypted') === 'string') return res.json({ data: { state: decryptCustomerToken(stored.get('signupStateEncrypted'), masterKey), appId, configId, graphApiVersion: graphVersionOrDefault(pointedData.graphApiVersion, 'v27.0'), expiresInSeconds: Math.max(1, Math.floor((expiresAt - Date.now()) / 1000)) } });
+      if (typeof stored.get('signupStateEncrypted') === 'string') return res.json({ data: { state: decryptCustomerToken(stored.get('signupStateEncrypted'), masterKey), appId, configId, connectionMethod, graphApiVersion: graphVersionOrDefault(pointedData.graphApiVersion, 'v27.0'), expiresInSeconds: Math.max(1, Math.floor((expiresAt - Date.now()) / 1000)) } });
+    }
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && pointedData.status === 'processing') {
+      return res.status(409).json({ error: { code: 'SIGNUP_SESSION_IN_PROGRESS', message: 'This signup is already being processed. Return to Workspace Settings shortly and resume it there.' } });
+    }
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt > Date.now() && pointedData.status !== 'awaiting_authorization' && ['awaiting_phone_selection', 'action_required', 'registering_number', 'configuring_webhooks'].includes(String(pointedData.status))) {
+      return res.status(409).json({ error: { code: 'SIGNUP_SESSION_MUST_BE_RESOLVED', message: 'Finish or cancel the current Meta setup before starting another connection method.' } });
+    }
+    if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && pointedData.status === 'awaiting_authorization') {
+      await pointedSession.ref.set({ status: 'cancelled', stage: 'replaced_before_authorization', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      await embeddedSignupSessionCredentialRef(pointedHash).delete().catch(() => {});
     }
     if (pointedSession.exists && pointedData.userUid === access.uid && pointedData.workspaceId === workspaceId && expiresAt <= Date.now()) {
       await expireEmbeddedSignupSession(pointedHash, access.uid, workspaceId);
@@ -3708,12 +3747,12 @@ app.post('/api/meta/embedded-signup/sessions', async (req, res) => {
   const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
   await sessionRef.create({
     stateHash, workspaceId, userUid: access.uid, status: 'awaiting_authorization', stage: 'authorization',
-    environment: 'internal_testing', metaAppId: appId, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION),
+    environment: 'internal_testing', connectionMethod, metaAppId: appId, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION),
     createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(), expiresAt: new Date(Date.now() + 10 * 60_000),
   });
   await embeddedSignupSessionCredentialRef(stateHash).set({ signupStateEncrypted: encryptCustomerToken(state, masterKey), createdAt: FieldValue.serverTimestamp() });
   await activeRef.set({ uid: access.uid, workspaceId, stateHash, updatedAt: FieldValue.serverTimestamp() });
-  return res.status(201).json({ data: { state, appId, configId, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION), expiresInSeconds: 600 } });
+  return res.status(201).json({ data: { state, appId, configId, connectionMethod, graphApiVersion: embeddedSignupGraphVersion(process.env.META_JS_ES_GRAPH_API_VERSION), expiresInSeconds: 600 } });
 });
 
 app.post('/api/meta/embedded-signup/complete', async (req, res) => {
@@ -3721,11 +3760,13 @@ app.post('/api/meta/embedded-signup/complete', async (req, res) => {
   if (!user) return;
   let stateHash: string;
   let identifiers: ReturnType<typeof validateSignupIdentifiers>;
+  let signupEvent: 'FINISH' | 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING';
   try {
     stateHash = hashSignupState(req.body?.state);
     const message = parseEmbeddedSignupMessage(String(req.body?.eventOrigin || ''), req.body?.eventMessage);
     if (!message || message.kind !== 'finished') throw new Error('Meta SDK completion event was not valid.');
     identifiers = validateSignupIdentifiers(message.account);
+    signupEvent = message.event;
   } catch { return res.status(400).json({ error: { code: 'INVALID_SIGNUP_RESPONSE', message: 'Meta signup completion event or state is invalid.' } }); }
   if (typeof req.body?.code !== 'string' || req.body.code.length < 8 || req.body.code.length > 4096) return res.status(400).json({ error: { code: 'AUTHORIZATION_CODE_REQUIRED', message: 'Meta did not return an authorization code.' } });
   const sessionRef = db.doc(`meta_js_signup_sessions/${stateHash}`);
@@ -3737,6 +3778,7 @@ app.post('/api/meta/embedded-signup/complete', async (req, res) => {
       if (!snapshot.exists || !signupStateIsUsable(snapshot.data() || {})) throw new Error('SESSION_INVALID');
       const data = snapshot.data()!;
       if (data.userUid !== user.uid) throw new Error('SESSION_USER_MISMATCH');
+      if (!embeddedSignupEventMatchesMethod(signupEvent, data.connectionMethod)) throw new Error('SESSION_EVENT_MISMATCH');
       const [member, grant, workspace, config] = await Promise.all([
         transaction.get(db.doc(`workspaces/${data.workspaceId}/members/${user.uid}`)),
         transaction.get(db.doc(`${EMBEDDED_SIGNUP_ACCESS_COLLECTION}/${embeddedSignupAccessId(user.uid, String(data.workspaceId))}`)),
@@ -3751,6 +3793,7 @@ app.post('/api/meta/embedded-signup/complete', async (req, res) => {
     });
   } catch (error) {
     const code = (error as Error).message;
+    if (code === 'SESSION_EVENT_MISMATCH') return res.status(400).json({ error: { code: 'SIGNUP_EVENT_METHOD_MISMATCH', message: 'Meta completion did not match the selected connection method. No connection was created.' } });
     return res.status(code === 'SESSION_USER_MISMATCH' || code === 'MEMBERSHIP_REQUIRED' ? 403 : 409).json({ error: { code: 'SIGNUP_SESSION_INVALID', message: 'Signup session is expired, already used, or belongs to another user.' } });
   }
   try {
@@ -3776,14 +3819,17 @@ app.post('/api/meta/embedded-signup/complete', async (req, res) => {
     if (eventSelected && !eligibleNumbers.some((item) => item.id === eventSelected)) throw Object.assign(new Error('The SDK phone number does not belong to the authorized WABA.'), { metaCode: 'PHONE_NUMBER_NOT_IN_WABA', stage: 'asset_validation' });
     const options = eligibleNumbers.map((item) => ({
       id: item.id, displayPhoneNumber: String(item.display_phone_number || ''), verifiedName: String(item.verified_name || ''),
-      qualityRating: String(item.quality_rating || ''), codeVerificationStatus: String(item.code_verification_status || ''), platformType: String(item.platform_type || ''),
+      qualityRating: String(item.quality_rating || ''), codeVerificationStatus: String(item.code_verification_status || ''), platformType: String(item.platform_type || ''), isOnBizApp: item.is_on_biz_app === true,
     }));
     const tokenExpirySeconds = [tokenValidation.expiresAtSeconds, tokenValidation.dataAccessExpiresAtSeconds].filter((value) => value > 0).sort((a, b) => a - b)[0] || 0;
     const tokenExpiresAt = tokenExpirySeconds > 0 ? new Date(tokenExpirySeconds * 1000) : exchange.expiresInSeconds ? new Date(Date.now() + exchange.expiresInSeconds * 1000) : null;
     const scopes = tokenValidation.scopes;
     const credentialRef = embeddedSignupSessionCredentialRef(stateHash);
     await credentialRef.set({ customerBusinessTokenEncrypted: encryptCustomerToken(exchange.accessToken, masterKey), tokenEncryptionVersion: 'v1', createdAt: FieldValue.serverTimestamp() });
-    const nextSession = { ...session!, wabaId: identifiers.wabaId, businessId: identifiers.businessId || '', phoneOptions: options, grantedPermissions: scopes.filter((scope): scope is string => typeof scope === 'string'), tokenExpiresAt, status: 'awaiting_phone_selection', stage: 'asset_validation', updatedAt: FieldValue.serverTimestamp(), requestId };
+    // The browser's business_id is an SDK hint, not proof of portfolio ownership.
+    // Keep only server-validated WABA/phone identifiers unless a portfolio can
+    // be independently verified through a supported Meta asset edge.
+    const nextSession = { ...session!, wabaId: identifiers.wabaId, signupEvent, phoneOptions: options, grantedPermissions: scopes.filter((scope): scope is string => typeof scope === 'string'), tokenExpiresAt, status: 'awaiting_phone_selection', stage: 'asset_validation', updatedAt: FieldValue.serverTimestamp(), requestId };
     await sessionRef.set(nextSession, { merge: true });
     const selectedNumberId = options.length === 1 ? String(options[0].id) : '';
     if (selectedNumberId) {
@@ -3828,6 +3874,7 @@ app.post('/api/meta/embedded-signup/register-number', async (req, res) => {
   const sessionSnapshot = await db.doc(`meta_js_signup_sessions/${stateHash}`).get();
   const session = sessionSnapshot.data();
   if (!sessionSnapshot.exists || session?.userUid !== user.uid || session.status !== 'action_required' || session.action !== 'register_number' || !session.selectedPhoneNumberId) return res.status(409).json({ error: { code: 'REGISTRATION_NOT_AVAILABLE', message: 'Number registration is not available for this session.' } });
+  if (session.connectionMethod === 'whatsapp_business_app_coexistence') return res.status(409).json({ error: { code: 'COEXISTENCE_REGISTRATION_BLOCKED', message: 'WhatsApp Business App coexistence numbers are already registered. Konnector will not submit Cloud API phone registration for this connection.' } });
   const expires = session.expiresAt instanceof Date ? session.expiresAt.getTime() : session.expiresAt?.toMillis?.() || 0;
   if (expires <= Date.now()) return res.status(409).json({ error: { code: 'SIGNUP_SESSION_EXPIRED', message: 'Signup session expired. Start again.' } });
   if (!await embeddedSignupSessionIsAuthorized(session, user.uid)) return res.status(403).json({ error: { code: 'EMBEDDED_SIGNUP_NOT_AUTHORIZED', message: 'Workspace access or internal signup authorization changed. Start a new authorized session.' } });
@@ -3867,6 +3914,71 @@ app.post('/api/meta/embedded-signup/register-number', async (req, res) => {
   const registered = metaPhoneRegistrationAction(registrationStatus) === 'ready';
   if (!registered) return res.status(202).json({ data: { status: 'registering_number', action: 'registration_pending', phoneNumberId: String(session.selectedPhoneNumberId), message: 'Meta accepted the registration request. Konnector will connect the number after Meta confirms its status; check again shortly.' } });
   return finishEmbeddedSignupResponse(res, stateHash, { ...session, status: 'registering_number', registrationRequestedAt: new Date() }, user, String(session.selectedPhoneNumberId));
+});
+
+app.post('/api/meta/coexistence/sync', async (req, res) => {
+  const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : '';
+  const integrationId = typeof req.body?.integrationId === 'string' ? req.body.integrationId : '';
+  const syncType = req.body?.syncType === 'contacts' ? 'contacts' : req.body?.syncType === 'history' ? 'history' : null;
+  if (!syncType || req.body?.consentConfirmed !== true) return res.status(400).json({ error: { code: 'SYNC_CONSENT_REQUIRED', message: 'Confirm the business customer’s consent before requesting contact or chat history synchronization.' } });
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(integrationId)) return res.status(400).json({ error: { code: 'INVALID_INTEGRATION', message: 'A valid WhatsApp connection is required.' } });
+  const access = await requireWorkspaceDeveloper(req, res, workspaceId);
+  if (!access) return;
+  const integrationRef = db.doc(`workspaces/${workspaceId}/integrations/${integrationId}`);
+  const statusField = syncType === 'contacts' ? 'coexistenceContactsSyncStatus' : 'coexistenceHistorySyncStatus';
+  const requestedAtField = syncType === 'contacts' ? 'coexistenceContactsSyncRequestedAt' : 'coexistenceHistorySyncRequestedAt';
+  const requestIdField = syncType === 'contacts' ? 'coexistenceContactsSyncRequestId' : 'coexistenceHistorySyncRequestId';
+  let integration: FirebaseFirestore.DocumentData | undefined;
+  let claimed = false;
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(integrationRef);
+    if (!snapshot.exists) return;
+    integration = snapshot.data();
+    if (integration?.status !== 'connected' || integration?.provider !== 'whatsapp' || integration?.connectionMethod !== 'whatsapp_business_app_coexistence' || integration?.coexistenceStatus !== 'active') return;
+    if (!canStartCoexistenceSync(integration[statusField])) return;
+    transaction.update(integrationRef, {
+      [statusField]: 'requesting', [requestedAtField]: FieldValue.serverTimestamp(),
+      [`${syncType}SyncConsentConfirmedAt`]: FieldValue.serverTimestamp(),
+      [`${syncType}SyncConsentConfirmedBy`]: access.uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    claimed = true;
+  });
+  if (!integration) return res.status(404).json({ error: { code: 'INTEGRATION_NOT_FOUND', message: 'WhatsApp connection was not found in this workspace.' } });
+  if (integration.status !== 'connected' || integration.connectionMethod !== 'whatsapp_business_app_coexistence' || integration.coexistenceStatus !== 'active') return res.status(409).json({ error: { code: 'COEXISTENCE_NOT_READY', message: 'Verified WhatsApp Business App coexistence is required before synchronizing data.' } });
+  if (!claimed) return res.status(409).json({ error: { code: 'SYNC_ALREADY_REQUESTED', message: 'Meta permits this synchronization request once per onboarding. The current status is shown in Workspace Settings; contact support before attempting any recovery.' } });
+  let token = '';
+  try { token = await getIntegrationToken(workspaceId, integrationId, integration); }
+  catch { /* The error response below remains sanitized. */ }
+  if (!token) {
+    await integrationRef.update({ [statusField]: 'failed', [`${syncType}SyncErrorCategory`]: 'CREDENTIAL_UNAVAILABLE', updatedAt: FieldValue.serverTimestamp() });
+    return res.status(503).json({ error: { code: 'CREDENTIAL_UNAVAILABLE', message: 'The encrypted customer authorization is unavailable. The one-time request was not retried; contact support before another attempt.' } });
+  }
+  const graphVersion = embeddedSignupGraphVersion(integration.graphApiVersion || process.env.META_JS_ES_GRAPH_API_VERSION);
+  try {
+    const result = await metaGraphRequest<{ request_id?: string }>(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(String(integration.phoneNumberId))}/smb_app_data`,
+      token,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', sync_type: syncType === 'contacts' ? 'smb_app_state_sync' : 'history' }) },
+    );
+    const requestId = typeof result.request_id === 'string' ? result.request_id.slice(0, 128) : '';
+    await integrationRef.update({ [statusField]: 'requested', [requestIdField]: requestId || null, [`${syncType}SyncErrorCategory`]: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() });
+    await db.collection(`workspaces/${workspaceId}/audit_logs`).add({
+      workspaceId, actorUid: access.uid, actorName: String(access.email || 'Workspace administrator').slice(0, 120),
+      action: syncType === 'contacts' ? 'integration.coexistence.contacts_sync_requested' : 'integration.coexistence.history_sync_requested',
+      resourceType: 'integration', resourceId: integrationId,
+      summary: `Requested one-time WhatsApp Business App ${syncType} synchronization after user confirmation.`,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return res.status(202).json({ data: { status: 'requested', message: syncType === 'history'
+      ? 'Meta accepted the one-time history request. It will only share history if the business permits it; Konnector will report completion from Meta webhooks.'
+      : 'Meta accepted the one-time contacts request. Contact updates will appear as Meta sends synchronization webhooks.' } });
+  } catch (error) {
+    const safe = sanitizeMetaError(error, [token]);
+    await integrationRef.update({ [statusField]: 'failed', [`${syncType}SyncErrorCategory`]: safe.category || 'META_REQUEST_FAILED', updatedAt: FieldValue.serverTimestamp() });
+    logger.warn('Meta Coexistence synchronization request failed.', { correlationId: crypto.randomUUID(), workspaceId, integrationId, syncType, category: safe.category, httpStatus: safe.httpStatus, metaCode: safe.metaCode, metaSubcode: safe.metaSubcode });
+    return res.status(502).json({ error: { code: 'COEXISTENCE_SYNC_REQUEST_FAILED', message: 'Meta did not confirm the one-time synchronization request. Konnector will not automatically retry because Meta allows a single request per onboarding.' } });
+  }
 });
 
 app.post('/api/meta/embedded-signup/cancel', async (req, res) => {
@@ -4495,6 +4607,221 @@ async function processMetaTemplateStatusEvent(event: ReturnType<typeof extractMe
   return 'template_status_applied';
 }
 
+async function resolveCoexistenceWebhookTarget(event: ReturnType<typeof extractMetaChanges>[number]) {
+  if (!event.phoneNumberId) return null;
+  const snapshot = await db.collectionGroup('integrations').where('provider', '==', 'whatsapp')
+    .where('wabaId', '==', event.wabaId).where('phoneNumberId', '==', event.phoneNumberId).limit(20).get();
+  const matches = snapshot.docs.filter((document) => document.get('status') === 'connected' && document.get('connectionMethod') === 'whatsapp_business_app_coexistence');
+  if (matches.length !== 1) return null;
+  const integrationDoc = matches[0];
+  return { doc: integrationDoc, workspaceId: integrationDoc.ref.parent.parent?.id || '' };
+}
+
+async function claimCoexistenceWebhookEvent(event: ReturnType<typeof extractMetaChanges>[number], workspaceId: string, integrationId: string): Promise<'claimed' | 'complete'> {
+  const ref = db.doc(`meta_webhook_events/${event.id}`);
+  let completed = false;
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (snapshot.exists && snapshot.get('state') === 'coexistence_processed') { completed = true; return; }
+    const base = {
+      provider: 'whatsapp', field: event.field, wabaId: event.wabaId, phoneNumberId: event.phoneNumberId,
+      workspaceId, integrationId, receivedAt: snapshot.exists ? snapshot.get('receivedAt') : FieldValue.serverTimestamp(),
+      state: 'coexistence_processing',
+    };
+    if (snapshot.exists) transaction.set(ref, { ...base, lastAttemptAt: FieldValue.serverTimestamp() }, { merge: true });
+    else transaction.create(ref, base);
+  });
+  return completed ? 'complete' : 'claimed';
+}
+
+async function markCoexistenceWebhookProcessed(event: ReturnType<typeof extractMetaChanges>[number], workspaceId: string, integrationId: string, summary: Record<string, unknown>) {
+  const received = db.doc(`meta_webhook_events/${event.id}`);
+  const workspaceEvent = db.doc(`workspaces/${workspaceId}/meta_webhook_events/${event.id}`);
+  const batch = db.batch();
+  batch.set(received, { state: 'coexistence_processed', ...summary, processedAt: FieldValue.serverTimestamp() }, { merge: true });
+  batch.set(workspaceEvent, {
+    provider: 'whatsapp', field: event.field, wabaId: event.wabaId, phoneNumberId: event.phoneNumberId,
+    workspaceId, integrationId, state: 'routed', ...summary, receivedAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  await batch.commit();
+}
+
+async function processCoexistenceContactSync(event: ReturnType<typeof extractMetaChanges>[number], correlationId: string): Promise<string> {
+  const target = await resolveCoexistenceWebhookTarget(event);
+  if (!target?.workspaceId || !target.doc.exists) return 'coexistence_contact_unassigned';
+  const integrationId = target.doc.id;
+  const consentRecorded = target.doc.get('contactsSyncConsentConfirmedAt');
+  if (!consentRecorded) {
+    await markCoexistenceWebhookProcessed(event, target.workspaceId, integrationId, { contactCount: 0, outcome: 'contact_sync_not_requested' });
+    return 'contact_sync_not_requested';
+  }
+  if (await claimCoexistenceWebhookEvent(event, target.workspaceId, integrationId) === 'complete') return 'duplicate';
+  const entries = Array.isArray(event.value.state_sync) ? event.value.state_sync : [];
+  const operations: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown> }> = [];
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    if (row.type !== 'contact') continue;
+    const contact = row.contact && typeof row.contact === 'object' ? row.contact as Record<string, unknown> : {};
+    const phoneRaw = typeof contact.phone_number === 'string' ? contact.phone_number : '';
+    const phone = normalizeMetaPhone(phoneRaw);
+    const userId = typeof contact.user_id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(contact.user_id) ? contact.user_id : '';
+    if (!phone && !userId) continue;
+    const contactId = phone
+      ? `meta_${crypto.createHash('sha256').update(phone).digest('hex').slice(0, 24)}`
+      : `meta_bsuid_${crypto.createHash('sha256').update(userId).digest('hex').slice(0, 24)}`;
+    const action = row.action === 'remove' ? 'removed' : 'active';
+    const name = typeof contact.full_name === 'string' && contact.full_name.trim()
+      ? contact.full_name.trim().slice(0, 120)
+      : typeof contact.username === 'string' && contact.username.trim() ? contact.username.trim().slice(0, 120) : '';
+    operations.push({
+      ref: db.doc(`workspaces/${target.workspaceId}/contacts/${contactId}`),
+      data: {
+        id: contactId, workspaceId: target.workspaceId,
+        ...(phone ? { phone } : {}), ...(userId ? { businessScopedUserId: userId } : {}), ...(name ? { name } : {}),
+        whatsappAppContactStatus: action, whatsappAppContactSyncedAt: FieldValue.serverTimestamp(),
+        whatsappAppContactSource: 'meta_smb_app_state_sync', updatedAt: FieldValue.serverTimestamp(),
+      },
+    });
+  }
+  for (let offset = 0; offset < operations.length; offset += 400) {
+    const batch = db.batch();
+    for (const operation of operations.slice(offset, offset + 400)) batch.set(operation.ref, operation.data, { merge: true });
+    await batch.commit();
+  }
+  const status = String(target.doc.get('coexistenceContactsSyncStatus') || 'not_requested');
+  if (status === 'requesting' || status === 'requested') {
+    await target.doc.ref.update({ coexistenceContactsSyncStatus: 'synchronized', coexistenceContactsSyncUpdatedAt: FieldValue.serverTimestamp() });
+  }
+  await markCoexistenceWebhookProcessed(event, target.workspaceId, integrationId, { contactCount: operations.length });
+  logger.info('Meta Coexistence contact state sync processed.', { correlationId, workspaceId: target.workspaceId, integrationId, contactCount: operations.length });
+  return 'coexistence_contacts_synchronized';
+}
+
+async function processCoexistenceHistory(event: ReturnType<typeof extractMetaChanges>[number], correlationId: string): Promise<string> {
+  const target = await resolveCoexistenceWebhookTarget(event);
+  if (!target?.workspaceId || !target.doc.exists) return 'coexistence_history_unassigned';
+  const integration = target.doc.data() || {};
+  const integrationId = target.doc.id;
+  if (!integration.historySyncConsentConfirmedAt) {
+    await markCoexistenceWebhookProcessed(event, target.workspaceId, integrationId, { historyCount: 0, outcome: 'history_sync_not_requested' });
+    return 'history_sync_not_requested';
+  }
+  if (await claimCoexistenceWebhookEvent(event, target.workspaceId, integrationId) === 'complete') return 'duplicate';
+  const historyItems = Array.isArray(event.value.history) ? event.value.history : [];
+  const errors = [
+    ...(Array.isArray(event.value.errors) ? event.value.errors : []),
+    ...historyItems.flatMap((item) => item && typeof item === 'object' && Array.isArray((item as Record<string, unknown>).errors) ? (item as Record<string, unknown>).errors as unknown[] : []),
+  ];
+  if (errors.length > 0) {
+    const declined = errors.some((item) => item && typeof item === 'object' && Number((item as Record<string, unknown>).code) === 2593109);
+    await target.doc.ref.update({ coexistenceHistorySyncStatus: declined ? 'not_shared' : 'action_required', coexistenceHistorySyncUpdatedAt: FieldValue.serverTimestamp() });
+    await markCoexistenceWebhookProcessed(event, target.workspaceId, integrationId, { historyCount: 0, outcome: declined ? 'history_not_shared' : 'history_sync_error' });
+    return declined ? 'history_not_shared' : 'history_sync_error';
+  }
+  const businessPhone = normalizeMetaPhone(String(event.value.metadata && typeof event.value.metadata === 'object' ? (event.value.metadata as Record<string, unknown>).display_phone_number || integration.displayPhoneNumber || '' : integration.displayPhoneNumber || ''));
+  const parsed = routedMessagesFromMetaChange('history', event.value, businessPhone);
+  const contactGroups = new Map<string, { contactId: string; phone?: string; userId?: string; displayName?: string; conversationId: string; latestAt: Date; latestPreview: string; messages: typeof parsed }>();
+  for (const route of parsed) {
+    const timestamp = parseMetaMessageTimestamp(route.message.timestamp);
+    if (!timestamp) continue;
+    const phone = route.contactPhone ? normalizeMetaPhone(route.contactPhone) || undefined : undefined;
+    const userId = route.contactUserId;
+    if (!phone && !userId) continue;
+    const contactId = phone
+      ? `meta_${crypto.createHash('sha256').update(phone).digest('hex').slice(0, 24)}`
+      : `meta_bsuid_${crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 24)}`;
+    const conversationId = `conv_${crypto.createHash('sha256').update(`${integrationId}:${contactId}`).digest('hex').slice(0, 32)}`;
+    const textObject = route.message.text && typeof route.message.text === 'object' ? route.message.text as Record<string, unknown> : {};
+    const preview = typeof textObject.body === 'string' ? textObject.body.slice(0, 120) : `[${String(route.message.type || 'message')}]`;
+    const existing = contactGroups.get(contactId);
+    if (existing) {
+      existing.messages.push(route);
+      if (!existing.displayName && route.contactName) existing.displayName = route.contactName;
+      if (timestamp > existing.latestAt) { existing.latestAt = timestamp; existing.latestPreview = preview; }
+    } else {
+      const threadContextName = route.contactName || '';
+      contactGroups.set(contactId, { contactId, phone, userId, ...(threadContextName ? { displayName: threadContextName } : {}), conversationId, latestAt: timestamp, latestPreview: preview, messages: [route] });
+    }
+  }
+  const contactData = [...contactGroups.values()].map((group) => ({
+    ref: db.doc(`workspaces/${target.workspaceId}/contacts/${group.contactId}`),
+    data: {
+      id: group.contactId, workspaceId: target.workspaceId,
+      ...(group.phone ? { phone: group.phone } : {}), ...(group.userId ? { businessScopedUserId: group.userId } : {}),
+      ...(group.displayName ? { name: group.displayName } : {}),
+      whatsappAppContactSource: 'meta_history', whatsappAppContactStatus: 'active', updatedAt: FieldValue.serverTimestamp(),
+    },
+  }));
+  for (let offset = 0; offset < contactData.length; offset += 400) {
+    const batch = db.batch();
+    for (const item of contactData.slice(offset, offset + 400)) batch.set(item.ref, item.data, { merge: true });
+    await batch.commit();
+  }
+  let messageCount = 0;
+  const allRoutes = [...contactGroups.values()].flatMap((group) => group.messages.map((route) => ({ group, route })));
+  for (let offset = 0; offset < allRoutes.length; offset += 120) {
+    const chunk = allRoutes.slice(offset, offset + 120);
+    const messageRefs = chunk.map(({ route }) => db.doc(`workspaces/${target.workspaceId}/messages/${String(route.message.id)}`));
+    const existingMessages = await db.getAll(...messageRefs);
+    const batch = db.batch();
+    chunk.forEach(({ group, route }, index) => {
+      // A live Cloud API message may already be present and billable. Preserve its original origin and billing attribution.
+      if (existingMessages[index].exists) return;
+      const timestamp = parseMetaMessageTimestamp(route.message.timestamp);
+      if (!timestamp) return;
+      const type = typeof route.message.type === 'string' ? route.message.type : 'unknown';
+      const textObject = route.message.text && typeof route.message.text === 'object' ? route.message.text as Record<string, unknown> : {};
+      const mediaObject = route.message[type] && typeof route.message[type] === 'object' ? route.message[type] as Record<string, unknown> : {};
+      const messageId = String(route.message.id);
+      const status = route.historyStatus && ['sent', 'delivered', 'read', 'failed'].includes(route.historyStatus)
+        ? route.historyStatus : route.direction === 'outbound' ? 'sent' : 'delivered';
+      const record = {
+        id: messageId, workspaceId: target.workspaceId, integrationId, conversationId: group.conversationId,
+        direction: route.direction, type, ...(typeof textObject.body === 'string' ? { text: textObject.body } : {}),
+        ...(typeof mediaObject.id === 'string' ? { mediaId: mediaObject.id } : {}),
+        from: route.direction === 'inbound' ? group.phone || '' : String(integration.displayPhoneNumber || ''),
+        ...(route.direction === 'outbound' && group.phone ? { to: group.phone } : {}),
+        status, providerMessageId: messageId, origin: 'whatsapp_business_app_history', billable: false,
+        isSimulated: false, createdAt: timestamp,
+      };
+      batch.set(messageRefs[index], record, { merge: true });
+      batch.set(db.doc(`workspaces/${target.workspaceId}/conversations/${group.conversationId}/messages/${messageId}`), record, { merge: true });
+      messageCount += 1;
+    });
+    await batch.commit();
+  }
+  const conversationRefs = [...contactGroups.values()].map((group) => db.doc(`workspaces/${target.workspaceId}/conversations/${group.conversationId}`));
+  const existingConversations = conversationRefs.length ? await db.getAll(...conversationRefs) : [];
+  for (let offset = 0; offset < contactGroups.size; offset += 400) {
+    const conversationBatch = db.batch();
+    const groups = [...contactGroups.values()].slice(offset, offset + 400);
+    groups.forEach((group, localIndex) => {
+      const index = offset + localIndex;
+      const existing = existingConversations[index];
+      const currentLatest = timestampToMillis(existing?.get('lastMessageAt'));
+      const isNewest = currentLatest === null || group.latestAt.getTime() > currentLatest;
+      conversationBatch.set(conversationRefs[index], {
+        id: group.conversationId, workspaceId: target.workspaceId, integrationId, contactId: group.contactId,
+        ...(group.phone ? { contactPhone: group.phone } : {}), ...(group.displayName ? { contactName: group.displayName } : {}),
+        status: String(existing?.get('status') || 'open'),
+        ...(isNewest ? { lastMessageAt: group.latestAt, lastMessagePreview: group.latestPreview } : {}),
+        historyImportedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+    });
+    if (groups.length) await conversationBatch.commit();
+  }
+  const progress = historyItems.reduce((max, item) => item && typeof item === 'object' && item.metadata && typeof item.metadata === 'object'
+    ? Math.max(max, Number((item.metadata as Record<string, unknown>).progress || 0)) : max, 0);
+  const phase = historyItems.reduce((max, item) => item && typeof item === 'object' && item.metadata && typeof item.metadata === 'object'
+    ? Math.max(max, Number((item.metadata as Record<string, unknown>).phase || 0)) : max, 0);
+  const nextStatus = progress >= 100 ? 'synchronized' : 'in_progress';
+  await target.doc.ref.update({ coexistenceHistorySyncStatus: nextStatus, coexistenceHistorySyncProgress: Math.max(Number(integration.coexistenceHistorySyncProgress || 0), progress), coexistenceHistorySyncPhase: phase, coexistenceHistorySyncUpdatedAt: FieldValue.serverTimestamp() });
+  await markCoexistenceWebhookProcessed(event, target.workspaceId, integrationId, { historyCount: messageCount, progress, phase });
+  logger.info('Meta Coexistence history webhook processed.', { correlationId, workspaceId: target.workspaceId, integrationId, historyCount: messageCount, progress, phase });
+  return 'coexistence_history_processed';
+}
+
 async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[number]): Promise<string> {
   const correlationId = metaWebhookCorrelationId(event.id);
   if (event.field === 'message_template_status_update') {
@@ -4505,6 +4832,8 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     logger.info('Meta webhook account update processed.', { correlationId, outcome: 'partner_added' });
     return 'partner_added';
   }
+  if (event.field === 'smb_app_state_sync') return processCoexistenceContactSync(event, correlationId);
+  if (event.field === 'history') return processCoexistenceHistory(event, correlationId);
 
   const dedupeRef = db.doc(`meta_webhook_events/${event.id}`);
   const integrationQuery = await db.collectionGroup('integrations')
@@ -4526,30 +4855,29 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     matchingIntegrationCount: integrationQuery.size,
     field: event.field,
   });
-  const messages = event.field === 'messages' && Array.isArray(event.value.messages) ? event.value.messages : [];
+  const messages = routedMessagesFromMetaChange(event.field, event.value, integration?.displayPhoneNumber);
   const statuses = event.field === 'messages' && Array.isArray(event.value.statuses) ? event.value.statuses : [];
   const routedMessages = workspaceId && integrationDoc ? await Promise.all(messages.map(async (messageValue) => {
-    if (!messageValue || typeof messageValue !== 'object') return null;
-    const message = messageValue as Record<string, unknown>;
-    if (typeof message.id !== 'string' || typeof message.from !== 'string') return null;
+    const { message } = messageValue;
     const timestamp = parseMetaMessageTimestamp(message.timestamp);
     if (!timestamp) {
       logger.warn('Meta inbound message skipped because its provider timestamp is invalid.', { correlationId, field: event.field });
       return null;
     }
-    const normalizedPhone = normalizeMetaPhone(message.from);
-    if (!normalizedPhone) return null;
-    const contactVariants = metaPhoneLookupVariants(message.from);
-    const contactQuery = await db.collection(`workspaces/${workspaceId}/contacts`)
-      .where('phone', 'in', contactVariants).limit(25).get();
-    const contactCandidates = contactQuery.docs.map((snapshot) => ({
+    const normalizedPhone = messageValue.contactPhone ? normalizeMetaPhone(messageValue.contactPhone) : null;
+    const contactVariants = normalizedPhone ? metaPhoneLookupVariants(normalizedPhone) : [];
+    const contactQuery = contactVariants.length ? await db.collection(`workspaces/${workspaceId}/contacts`)
+      .where('phone', 'in', contactVariants).limit(25).get() : null;
+    const contactCandidates = (contactQuery?.docs || []).map((snapshot) => ({
       id: snapshot.id,
       phone: snapshot.get('phone'),
       name: snapshot.get('name'),
       updatedAt: snapshot.get('updatedAt'),
     }));
-    const normalizedContactId = `meta_${crypto.createHash('sha256').update(normalizedPhone).digest('hex').slice(0, 24)}`;
-    const legacyContactId = `meta_${crypto.createHash('sha256').update(message.from).digest('hex').slice(0, 24)}`;
+    const normalizedContactId = normalizedPhone
+      ? `meta_${crypto.createHash('sha256').update(normalizedPhone).digest('hex').slice(0, 24)}`
+      : `meta_bsuid_${crypto.createHash('sha256').update(String(messageValue.contactUserId)).digest('hex').slice(0, 24)}`;
+    const legacyContactId = normalizedPhone ? `meta_${crypto.createHash('sha256').update(messageValue.contactPhone || '').digest('hex').slice(0, 24)}` : normalizedContactId;
     const contactIdsForThreadLookup = [...new Set([
       ...contactCandidates.map((contact) => contact.id),
       normalizedContactId,
@@ -4565,17 +4893,13 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
       lastMessageAt: snapshot.get('lastMessageAt'),
       updatedAt: snapshot.get('updatedAt'),
     })), String(integration?.id || integrationDoc.id));
-    const existingContact = findMetaContactByPhone(
-      contactCandidates,
-      message.from,
-      typeof existingConversation?.contactId === 'string' ? existingConversation.contactId : undefined,
-    );
+    const existingContact = normalizedPhone ? findMetaContactByPhone(contactCandidates, normalizedPhone, typeof existingConversation?.contactId === 'string' ? existingConversation.contactId : undefined) : undefined;
     const contactId = typeof existingConversation?.contactId === 'string'
       ? existingConversation.contactId
       : existingContact?.id || normalizedContactId;
     const conversationId = existingConversation?.id
       || `conv_${crypto.createHash('sha256').update(`${integrationDoc.id}:${contactId}`).digest('hex').slice(0, 32)}`;
-    return { message, timestamp, normalizedPhone, existingContact, contactId, conversationId, existingConversation };
+    return { ...messageValue, timestamp, normalizedPhone: normalizedPhone || '', existingContact, contactId, conversationId, existingConversation };
   })) : [];
   const statusQueries = workspaceId ? await Promise.all(statuses.map(async (statusValue) => {
     if (!statusValue || typeof statusValue !== 'object') return null;
@@ -4619,6 +4943,12 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     for (const [conversationId, conversationRef] of conversationRefs) {
       conversationSnapshots.set(conversationId, await transaction.get(conversationRef));
     }
+    const messageSnapshots = new Map<string, FirebaseFirestore.DocumentSnapshot>();
+    for (const routedMessage of routedMessages) {
+      if (!routedMessage) continue;
+      const id = String(routedMessage.message.id);
+      messageSnapshots.set(id, await transaction.get(db.doc(`workspaces/${workspaceId}/messages/${id}`)));
+    }
     const automationSnapshot = workspaceId && integrationDoc && event.field === 'messages' && routedMessages.length > 0
       ? await transaction.get(db.collection(`workspaces/${workspaceId}/automations`).where('enabled', '==', true).limit(100))
       : null;
@@ -4629,7 +4959,7 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
         (timestampToMillis(left.createdAt) || 0) - (timestampToMillis(right.createdAt) || 0) || String(left.id).localeCompare(String(right.id)));
     const selectedReplyRuleByMessage = new Map<string, string>();
     for (const routedMessage of routedMessages) {
-      if (!routedMessage || routedMessage.message.type !== 'text') continue;
+      if (!routedMessage || routedMessage.direction !== 'inbound' || routedMessage.origin !== 'cloud_api' || routedMessage.message.type !== 'text') continue;
       const textValue = routedMessage.message.text && typeof routedMessage.message.text === 'object'
         ? String((routedMessage.message.text as Record<string, unknown>).body || '')
         : '';
@@ -4714,8 +5044,13 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     const latestInboundAtByConversation = new Map<string, unknown>();
     for (const routedMessage of routedMessages) {
       if (!routedMessage) continue;
-      const { message, timestamp, normalizedPhone, existingContact, contactId, conversationId } = routedMessage;
+      const { message, timestamp, normalizedPhone, existingContact, contactId, conversationId, direction, origin, billable } = routedMessage;
       const messageId = String(message.id);
+      const existingMessage = messageSnapshots.get(messageId);
+      // Meta can echo an app message after the Cloud API has already stored the
+      // same provider id. Preserve that first record's Cloud API billing origin.
+      if (origin === 'whatsapp_business_app' && existingMessage?.exists &&
+          existingMessage.get('origin') === 'cloud_api' && existingMessage.get('billable') !== false) continue;
       const messageRef = db.doc(`workspaces/${workspaceId}/messages/${message.id}`);
       const contactRef = db.doc(`workspaces/${workspaceId}/contacts/${contactId}`);
       const contactValues = Array.isArray(event.value.contacts) ? event.value.contacts : [];
@@ -4724,7 +5059,9 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
       const profile = contactMatch?.profile && typeof contactMatch.profile === 'object'
         ? contactMatch.profile as Record<string, unknown>
         : {};
-      const contactName = typeof profile.name === 'string' && profile.name.trim()
+      const contactName = typeof routedMessage.contactName === 'string' && routedMessage.contactName.trim()
+        ? routedMessage.contactName.trim()
+        : typeof profile.name === 'string' && profile.name.trim()
         ? profile.name.trim()
         : typeof existingContact?.name === 'string' && existingContact.name.trim()
           ? existingContact.name.trim()
@@ -4745,31 +5082,38 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
       const isNewestMessage = currentLastMessageAt === null || timestamp.getTime() > currentLastMessageAt;
       if (isNewestMessage) latestMessageAtByConversation.set(conversationId, timestamp.getTime());
       else if (!latestMessageAtByConversation.has(conversationId)) latestMessageAtByConversation.set(conversationId, currentLastMessageAt);
-      const previousLastInboundAt = latestInboundAtByConversation.has(conversationId)
-        ? latestInboundAtByConversation.get(conversationId)
-        : conversationSnapshot?.get('lastInboundAt');
-      const windowUpdate = nextCustomerServiceWindow('inbound', previousLastInboundAt, timestamp)!;
-      latestInboundAtByConversation.set(conversationId, windowUpdate.lastInboundAt);
       transaction.set(contactRef, {
         id: contactId,
         workspaceId,
         name: contactName,
-        phone: normalizedPhone,
+        ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+        ...(routedMessage.contactUserId ? { businessScopedUserId: routedMessage.contactUserId } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
+      const inboundCloudApi = direction === 'inbound' && origin === 'cloud_api';
+      let windowUpdate: ReturnType<typeof nextCustomerServiceWindow> = null;
+      if (inboundCloudApi) {
+        const previousLastInboundAt = latestInboundAtByConversation.has(conversationId)
+          ? latestInboundAtByConversation.get(conversationId)
+          : conversationSnapshot?.get('lastInboundAt');
+        windowUpdate = nextCustomerServiceWindow('inbound', previousLastInboundAt, timestamp);
+        if (windowUpdate) latestInboundAtByConversation.set(conversationId, windowUpdate.lastInboundAt);
+      }
       const messageRecord = {
         id: messageId,
         workspaceId,
         integrationId: integration.id || integrationDoc.id,
         conversationId,
-        direction: 'inbound',
+        direction,
+        origin,
+        billable,
         type: typeof message.type === 'string' ? message.type : 'unknown',
         text: typeof textObject.body === 'string' ? textObject.body : undefined,
         ...(typeof mediaObject.id === 'string' ? { mediaId: mediaObject.id } : {}),
         ...(typeof mediaObject.mime_type === 'string' ? { mediaMimeType: mediaObject.mime_type } : {}),
         ...(typeof mediaObject.filename === 'string' ? { mediaFileName: mediaObject.filename.slice(0, 128) } : {}),
-        from: normalizedPhone,
-        status: 'delivered',
+        ...(direction === 'inbound' ? { from: normalizedPhone || String(message.from || '') } : { from: String(integration?.displayPhoneNumber || ''), ...(normalizedPhone ? { to: normalizedPhone } : {}) }),
+        status: direction === 'inbound' ? 'delivered' : 'sent',
         providerMessageId: message.id,
         webhookCorrelationId: correlationId,
         isSimulated: false,
@@ -4785,13 +5129,12 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
         contactName,
         contactPhone: normalizedPhone,
         status: 'open',
-        unreadCount: FieldValue.increment(1),
+        ...(direction === 'inbound' ? { unreadCount: FieldValue.increment(1) } : {}),
         ...(isNewestMessage ? { lastMessagePreview: preview, lastMessageAt: timestamp } : {}),
-        lastInboundAt: windowUpdate.lastInboundAt,
-        customerServiceWindowExpiresAt: windowUpdate.customerServiceWindowExpiresAt,
+        ...(windowUpdate ? { lastInboundAt: windowUpdate.lastInboundAt, customerServiceWindowExpiresAt: windowUpdate.customerServiceWindowExpiresAt } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
-      const automationId = selectedReplyRuleByMessage.get(messageId);
+      const automationId = inboundCloudApi ? selectedReplyRuleByMessage.get(messageId) : undefined;
       const automationRun = automationRunSnapshots.get(messageId);
       if (automationId && automationRun && !automationRun.snapshot.exists) {
         const runId = whatsappAutomationRunId(workspaceId, automationId, messageId);
@@ -4810,7 +5153,8 @@ async function processMetaEvent(event: ReturnType<typeof extractMetaChanges>[num
     }
     if (internalTestConfig?.exists && internalTestConfig.get('workspaceId') === workspaceId && internalTestConfig.get('integrationId') === integrationDoc?.id) {
       const internalUpdates: Record<string, unknown> = { lastIncomingWebhookAt: new Date().toISOString() };
-      if (messages.length > 0) internalUpdates.lastIncomingWebhookEvent = 'message.received';
+      if (event.field === 'messages' && messages.length > 0) internalUpdates.lastIncomingWebhookEvent = 'message.received';
+      else if (event.field === 'smb_message_echoes' && routedMessages.length > 0) internalUpdates.lastIncomingWebhookEvent = 'message.mobile_app_echo';
       else if (statuses.length > 0) internalUpdates.lastIncomingWebhookEvent = 'message.status';
       const latestOutboundStatus = [...statusQueries].reverse().find((item) => item?.ref && item.direction === 'outbound');
       if (latestOutboundStatus) internalUpdates.lastOutgoingMessageStatus = latestOutboundStatus.status;
@@ -5190,7 +5534,20 @@ export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECT
   const workerEndpoint = `https://${location}-${project}.cloudfunctions.net/processWebhookTask`;
   for (const event of changes) {
     const correlationId = metaWebhookCorrelationId(event.id);
+    let storedPayloadPath = '';
     try {
+      let taskEvent = event;
+      const serializedValue = JSON.stringify(event.value);
+      if (Buffer.byteLength(serializedValue, 'utf8') > 650 * 1024) {
+        if (!/^[a-f\d]{64}$/i.test(event.id)) throw new Error('Invalid event id for large webhook storage.');
+        storedPayloadPath = `meta-webhook-payloads/${event.id}.json`;
+        await getStorage().bucket().file(storedPayloadPath).save(serializedValue, {
+          resumable: false,
+          contentType: 'application/json',
+          metadata: { metadata: { purpose: 'verified-meta-webhook-processing', eventId: event.id } },
+        });
+        taskEvent = { ...event, value: {}, payloadStoragePath: storedPayloadPath };
+      }
       await tasksClient.createTask({
         parent,
         task: {
@@ -5198,7 +5555,7 @@ export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECT
             httpMethod: 'POST',
             url: workerEndpoint,
             headers: { 'Content-Type': 'application/json' },
-            body: encodeMetaWebhookTaskBody(event),
+            body: encodeMetaWebhookTaskBody(taskEvent),
             oidcToken: { serviceAccountEmail: `${project}@appspot.gserviceaccount.com` },
           },
         },
@@ -5222,6 +5579,7 @@ export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECT
         region: location,
         errorCode: code,
       });
+      if (storedPayloadPath) await getStorage().bucket().file(storedPayloadPath).delete({ ignoreNotFound: true }).catch(() => undefined);
       res.status(503).send('Unable to queue webhook events');
       return;
     }
@@ -5233,13 +5591,15 @@ export const metaWebhook = onRequest({ region: 'europe-west1', secrets: [KONNECT
 export const processWebhookTask = onTaskDispatched(
   {
     region: 'europe-west1',
+    timeoutSeconds: 540,
+    memory: '1GiB',
     retryConfig: { maxAttempts: 5, minBackoffSeconds: 5, maxBackoffSeconds: 120 },
     rateLimits: { maxConcurrentDispatches: 25 },
   },
   async (req) => {
-    const event = req.data as ReturnType<typeof extractMetaChanges>[number] | undefined;
-    const correlationId = metaWebhookCorrelationId(event?.id);
-    if (!event?.id || !event.value || typeof event.value !== 'object') {
+    const taskEvent = req.data as ReturnType<typeof extractMetaChanges>[number] | undefined;
+    const correlationId = metaWebhookCorrelationId(taskEvent?.id);
+    if (!taskEvent?.id || !taskEvent.value || typeof taskEvent.value !== 'object') {
       logger.error('Meta webhook task contains an invalid event payload.', {
         correlationId,
         queue: req.queueName,
@@ -5248,6 +5608,19 @@ export const processWebhookTask = onTaskDispatched(
         dataPresent: Boolean(req.data),
       });
       return;
+    }
+    let event = taskEvent;
+    if (taskEvent.payloadStoragePath) {
+      if (!/^[a-f\d]{64}$/i.test(taskEvent.id) || taskEvent.payloadStoragePath !== `meta-webhook-payloads/${taskEvent.id}.json`) {
+        logger.error('Meta webhook task contains an invalid private payload reference.', { correlationId });
+        return;
+      }
+      const [payloadBytes] = await getStorage().bucket().file(taskEvent.payloadStoragePath).download();
+      const restoredValue = JSON.parse(payloadBytes.toString('utf8')) as unknown;
+      if (!restoredValue || typeof restoredValue !== 'object' || Array.isArray(restoredValue)) {
+        throw new Error('Stored Meta webhook payload is invalid.');
+      }
+      event = { ...taskEvent, value: restoredValue as Record<string, unknown> };
     }
     logger.info('Meta webhook task processing started.', {
       correlationId,
@@ -5258,6 +5631,9 @@ export const processWebhookTask = onTaskDispatched(
     });
     try {
       const outcome = await processMetaEvent(event);
+      if (taskEvent.payloadStoragePath) {
+        await getStorage().bucket().file(taskEvent.payloadStoragePath).delete({ ignoreNotFound: true }).catch(() => undefined);
+      }
       logger.info('Meta webhook task completed.', {
         correlationId,
         queue: req.queueName,

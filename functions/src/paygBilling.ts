@@ -12,6 +12,9 @@ export interface BillableMessageRecord {
   direction?: unknown;
   status?: unknown;
   isSimulated?: unknown;
+  /** Explicit false is used for WhatsApp Business app echoes and imported history. */
+  billable?: unknown;
+  origin?: unknown;
   createdAt?: unknown;
 }
 
@@ -151,7 +154,9 @@ export function summarizeBillableMessages(
 
   for (const record of records) {
     const message = record.data;
-    if (message.isSimulated === true || (message.direction !== 'inbound' && message.direction !== 'outbound')) continue;
+    if (message.isSimulated === true || message.billable === false ||
+        message.origin === 'whatsapp_business_app' || message.origin === 'whatsapp_business_app_history' ||
+        (message.direction !== 'inbound' && message.direction !== 'outbound')) continue;
     if (message.direction === 'outbound' && !['sent', 'delivered', 'read'].includes(String(message.status))) continue;
     if (message.direction === 'inbound' && message.status === 'failed') continue;
     const createdAt = timestampMillis(message.createdAt);

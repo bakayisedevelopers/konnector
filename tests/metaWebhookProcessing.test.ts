@@ -9,6 +9,7 @@ import {
   metaWebhookCorrelationId,
   normalizeMetaPhone,
 } from '../functions/src/metaMessageRouting.js';
+import { extractMetaChanges } from '../functions/src/metaHostedSignup.js';
 
 const firestoreIndexes = JSON.parse(readFileSync(new URL('../firestore.indexes.json', import.meta.url), 'utf8')) as {
   indexes: Array<{ collectionGroup: string; queryScope: string; fields: Array<{ fieldPath: string; order?: string }> }>;
@@ -32,6 +33,20 @@ describe('Meta webhook routing', () => {
     const decoded = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
     expect(decoded).toEqual({ data: event });
     expect(Object.keys(decoded)).toEqual(['data']);
+  });
+
+  it('extracts Coexistence echo and history changes with stable workspace routing IDs', () => {
+    const payload = { object: 'whatsapp_business_account', entry: [{ id: '123456', changes: [
+      { field: 'smb_message_echoes', value: { metadata: { phone_number_id: '654321' }, message_echoes: [{ id: 'wamid.echo-1', to: '27820001111' }] } },
+      { field: 'history', value: { metadata: { phone_number_id: '654321' }, history: [{ phase: 1 }] } },
+    ] }] };
+    const events = extractMetaChanges(payload);
+    expect(events).toHaveLength(2);
+    expect(events.map(({ field, wabaId, phoneNumberId }) => ({ field, wabaId, phoneNumberId }))).toEqual([
+      { field: 'smb_message_echoes', wabaId: '123456', phoneNumberId: '654321' },
+      { field: 'history', wabaId: '123456', phoneNumberId: '654321' },
+    ]);
+    expect(extractMetaChanges(payload).map((event) => event.id)).toEqual(events.map((event) => event.id));
   });
 
   it('produces a short stable correlation identifier from the event hash', () => {

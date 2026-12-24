@@ -3,6 +3,78 @@ import crypto from 'node:crypto';
 export const META_WEBHOOK_TASK_QUEUE_NAME = 'processWebhookTask';
 export const WHATSAPP_CUSTOMER_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+export type MetaMessageOrigin = 'cloud_api' | 'whatsapp_business_app' | 'whatsapp_business_app_history';
+export interface RoutedMetaMessage {
+  message: Record<string, unknown>;
+  direction: 'inbound' | 'outbound';
+  contactPhone?: string;
+  contactUserId?: string;
+  contactName?: string;
+  origin: MetaMessageOrigin;
+  billable: boolean;
+  historyStatus?: string;
+}
+
+/** Normalize Cloud API, Coexistence echo, and opted-in history payloads without changing their origin. */
+export function routedMessagesFromMetaChange(
+  field: string,
+  value: Record<string, unknown>,
+  businessPhone?: unknown,
+): RoutedMetaMessage[] {
+  const result: RoutedMetaMessage[] = [];
+  const add = (raw: unknown, direction: 'inbound' | 'outbound', origin: MetaMessageOrigin, contactPhone: unknown, contactUserId?: unknown, historyStatus?: unknown, contactName?: unknown) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const message = raw as Record<string, unknown>;
+    if (typeof message.id !== 'string' || !message.id || message.id.includes('/')) return;
+    const normalizedPhone = typeof contactPhone === 'string' && normalizeMetaPhone(contactPhone) ? contactPhone : undefined;
+    const normalizedUserId = typeof contactUserId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(contactUserId) ? contactUserId : undefined;
+    if (!normalizedPhone && !normalizedUserId) return;
+    result.push({
+      message,
+      direction,
+      ...(normalizedPhone ? { contactPhone: normalizedPhone } : {}),
+      ...(normalizedUserId ? { contactUserId: normalizedUserId } : {}),
+      ...(typeof contactName === 'string' && contactName.trim() ? { contactName: contactName.trim().slice(0, 120) } : {}),
+      origin,
+      billable: origin === 'cloud_api',
+      ...(typeof historyStatus === 'string' ? { historyStatus } : {}),
+    });
+  };
+
+  if (field === 'messages') {
+    for (const item of Array.isArray(value.messages) ? value.messages : []) {
+      const message = item && typeof item === 'object' ? item as Record<string, unknown> : {};
+      add(item, 'inbound', 'cloud_api', message.from, message.from_user_id);
+    }
+  } else if (field === 'smb_message_echoes') {
+    for (const item of Array.isArray(value.message_echoes) ? value.message_echoes : []) {
+      const message = item && typeof item === 'object' ? item as Record<string, unknown> : {};
+      add(item, 'outbound', 'whatsapp_business_app', message.to, message.to_user_id);
+    }
+  } else if (field === 'history') {
+    const business = normalizeMetaPhone(String(businessPhone || value.metadata && (value.metadata as Record<string, unknown>).display_phone_number || ''));
+    for (const phase of Array.isArray(value.history) ? value.history : []) {
+      if (!phase || typeof phase !== 'object') continue;
+      for (const threadValue of Array.isArray((phase as Record<string, unknown>).threads) ? (phase as Record<string, unknown>).threads as unknown[] : []) {
+        if (!threadValue || typeof threadValue !== 'object') continue;
+        const thread = threadValue as Record<string, unknown>;
+        const context = thread.context && typeof thread.context === 'object' ? thread.context as Record<string, unknown> : {};
+        const phone = thread.id || context.wa_id;
+        const contactUserId = context.user_id;
+        for (const item of Array.isArray(thread.messages) ? thread.messages : []) {
+          if (!item || typeof item !== 'object') continue;
+          const message = item as Record<string, unknown>;
+          const from = normalizeMetaPhone(String(message.from || ''));
+          const isInbound = typeof message.from_user_id === 'string' || (Boolean(from) && from !== business);
+          const historyContext = message.history_context && typeof message.history_context === 'object' ? message.history_context as Record<string, unknown> : {};
+          add(message, isInbound ? 'inbound' : 'outbound', 'whatsapp_business_app_history', phone, contactUserId || message.from_user_id, historyContext.status, context.username);
+        }
+      }
+    }
+  }
+  return result;
+}
+
 /** Read supported timestamp shapes without guessing at the source's unit. */
 export function timestampToMillis(value: unknown): number | null {
   let millis: number | null = null;

@@ -52,4 +52,15 @@ describe('PAYG billing calculations', () => {
     ];
     expect(summarizeBillableMessages(records, window, linkedAt)).toEqual({ inboundMessages: 1, outboundMessages: 1, amountCents: 24 });
   });
+
+  it('excludes WhatsApp Business App echoes and imported history from Konnector usage', () => {
+    const window = monthWindowInSouthAfrica(new Date('2026-03-15T12:00:00.000Z'));
+    const records = [
+      { documentId: 'cloud-in', data: { id: 'cloud-in', conversationId: 'c1', direction: 'inbound', status: 'delivered', origin: 'cloud_api', billable: true, createdAt: new Date('2026-03-03T01:00:00.000Z') } },
+      { documentId: 'app-echo', data: { id: 'app-echo', conversationId: 'c1', direction: 'outbound', status: 'sent', origin: 'whatsapp_business_app', billable: false, createdAt: new Date('2026-03-03T02:00:00.000Z') } },
+      { documentId: 'history-in', data: { id: 'history-in', conversationId: 'c1', direction: 'inbound', status: 'delivered', origin: 'whatsapp_business_app_history', billable: false, createdAt: new Date('2026-03-03T03:00:00.000Z') } },
+      { documentId: 'explicit-nonbillable', data: { id: 'explicit-nonbillable', conversationId: 'c1', direction: 'outbound', status: 'sent', billable: false, createdAt: new Date('2026-03-03T04:00:00.000Z') } },
+    ];
+    expect(summarizeBillableMessages(records, window)).toEqual({ inboundMessages: 1, outboundMessages: 0, amountCents: 8 });
+  });
 });

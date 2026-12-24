@@ -87,6 +87,15 @@ export interface Integration {
   provider: ProviderId;
   label: string;
   onboardingMethod: 'manual' | 'embedded_signup' | 'test_simulation';
+  connectionMethod?: 'standard_cloud_api' | 'whatsapp_business_app_coexistence';
+  businessPortfolioId?: string;
+  coexistenceStatus?: string;
+  coexistenceContactsSyncStatus?: string;
+  coexistenceHistorySyncStatus?: string;
+  coexistenceContactsSyncRequestId?: string;
+  coexistenceHistorySyncRequestId?: string;
+  coexistenceHistorySyncProgress?: number;
+  coexistenceHistorySyncPhase?: number;
   mode: EnvironmentMode;
   status: IntegrationStatus;
   wabaId?: string;
@@ -148,6 +157,8 @@ export interface Message {
   workspaceId: string;
   conversationId: string;
   direction: MessageDirection;
+  origin?: 'cloud_api' | 'whatsapp_business_app' | 'whatsapp_business_app_history';
+  billable?: boolean;
   type: MessageType;
   text?: string;
   templateName?: string;

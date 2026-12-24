@@ -8,6 +8,8 @@ export interface MetaWebhookChange {
   value: Record<string, unknown>;
   wabaId: string;
   phoneNumberId: string;
+  /** Private Cloud Storage reference for oversized (typically history) webhook bodies. */
+  payloadStoragePath?: string;
 }
 
 export function extractMetaChanges(payload: Record<string, unknown>): MetaWebhookChange[] {
@@ -33,6 +35,11 @@ export function extractMetaChanges(payload: Record<string, unknown>): MetaWebhoo
       const wabaId = partnerInfo?.wabaId || entryId;
       const metaIds = new Set<string>();
       for (const message of Array.isArray(value.messages) ? value.messages : []) {
+        if (message && typeof message === 'object' && typeof (message as Record<string, unknown>).id === 'string') {
+          metaIds.add(String((message as Record<string, unknown>).id));
+        }
+      }
+      for (const message of Array.isArray(value.message_echoes) ? value.message_echoes : []) {
         if (message && typeof message === 'object' && typeof (message as Record<string, unknown>).id === 'string') {
           metaIds.add(String((message as Record<string, unknown>).id));
         }
@@ -164,6 +171,7 @@ export interface GraphPhoneNumber {
   quality_rating?: string;
   code_verification_status?: string;
   platform_type?: string;
+  is_on_biz_app?: boolean;
 }
 
 export async function discoverCustomerPhoneNumbers(
@@ -180,7 +188,7 @@ export async function discoverCustomerPhoneNumbers(
   let after: string | undefined;
   for (let page = 0; page < 40; page += 1) {
     const url = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(wabaId)}/phone_numbers`);
-    url.searchParams.set('fields', 'id,display_phone_number,verified_name,quality_rating,code_verification_status,platform_type');
+    url.searchParams.set('fields', 'id,display_phone_number,verified_name,quality_rating,code_verification_status,platform_type,is_on_biz_app');
     if (after) url.searchParams.set('after', after);
     let body: { data?: unknown; paging?: { next?: unknown; cursors?: { after?: unknown } } };
     try {

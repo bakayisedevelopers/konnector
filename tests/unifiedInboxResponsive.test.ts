@@ -8,8 +8,7 @@ describe('Unified Inbox responsive layout', () => {
     expect(component).toContain('grid-cols-1');
     expect(component).toContain('lg:grid-cols-[minmax(240px,0.85fr)_minmax(0,2fr)]');
     expect(component).toContain('w-full min-w-0 max-w-full');
-    expect(component).toContain('max-h-[280px]');
-    expect(component).toContain('lg:max-h-none');
+    expect(component).toContain('min-h-0 flex-1 overflow-y-auto scrollbar-hidden');
     expect(component).toContain('overflow-hidden');
   });
 

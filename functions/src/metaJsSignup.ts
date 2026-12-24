@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 
 export const META_EMBEDDED_SIGNUP_MESSAGE_ORIGIN = 'https://www.facebook.com';
+export type EmbeddedSignupConnectionMethod = 'standard_cloud_api' | 'whatsapp_business_app_coexistence';
+export const META_COEXISTENCE_FINISH_EVENT = 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING';
 export type EmbeddedSignupStatus =
   | 'awaiting_authorization' | 'processing' | 'awaiting_phone_selection' | 'registering_number'
   | 'configuring_webhooks' | 'connected' | 'action_required' | 'failed'
@@ -32,7 +34,7 @@ export function validateSignupIdentifiers(input: unknown): { wabaId: string; pho
 }
 
 export type EmbeddedSignupMessage =
-  | { kind: 'finished'; account: ReturnType<typeof validateSignupIdentifiers> }
+  | { kind: 'finished'; account: ReturnType<typeof validateSignupIdentifiers>; event: 'FINISH' | typeof META_COEXISTENCE_FINISH_EVENT }
   | { kind: 'cancelled' }
   | { kind: 'error'; message: string }
   | { kind: 'unsupported'; message: string };
@@ -48,14 +50,29 @@ export function parseEmbeddedSignupMessage(origin: string, rawData: unknown): Em
   const message = parsed as Record<string, unknown>;
   if (message.type !== 'WA_EMBEDDED_SIGNUP' || typeof message.event !== 'string') return null;
   if (message.event === 'CANCEL') return { kind: 'cancelled' };
-  if (message.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING') return { kind: 'unsupported', message: 'WhatsApp Business app coexistence onboarding is not supported in this flow.' };
   if (message.event === 'ERROR') {
     const data = message.data && typeof message.data === 'object' ? message.data as Record<string, unknown> : {};
     return { kind: 'error', message: typeof data.error_message === 'string' ? data.error_message.slice(0, 200) : 'Meta signup could not be completed.' };
   }
-  if (message.event !== 'FINISH') return null;
-  try { return { kind: 'finished', account: validateSignupIdentifiers(message.data) }; }
+  if (message.event !== 'FINISH' && message.event !== META_COEXISTENCE_FINISH_EVENT) return null;
+  try { return { kind: 'finished', event: message.event, account: validateSignupIdentifiers(message.data) }; }
   catch { return { kind: 'error', message: 'Meta completed signup without valid business account identifiers.' }; }
+}
+
+export function embeddedSignupEventMatchesMethod(
+  event: unknown,
+  method: unknown,
+): boolean {
+  if (method === 'whatsapp_business_app_coexistence') return event === META_COEXISTENCE_FINISH_EVENT;
+  return (method === undefined || method === null || method === 'standard_cloud_api') && event === 'FINISH';
+}
+
+export function isMetaCoexistencePhoneReady(phone: { is_on_biz_app?: unknown; platform_type?: unknown }): boolean {
+  return phone.is_on_biz_app === true && String(phone.platform_type || '').toUpperCase() === 'CLOUD_API';
+}
+
+export function canStartCoexistenceSync(status: unknown): boolean {
+  return status === undefined || status === null || status === '' || status === 'not_requested';
 }
 
 export function signupStateIsUsable(session: { status?: unknown; expiresAt?: { toMillis?: () => number } }, now = Date.now()): boolean {
